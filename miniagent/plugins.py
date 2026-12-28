@@ -44,7 +44,7 @@ class PluginManager(object):
         self.registry = registry
         self.ctx = ctx
         self.loaded: List[LoadedPlugin] = []
-        self.disabled: set = set()      # 被手动禁用的插件名
+        self.disabled: set = {"example_tools"}  # 示例插件按需启用
         self.available: List[LoadedPlugin] = []   # 目录里发现但当前没加载的
 
     def load_all(self) -> List[LoadedPlugin]:

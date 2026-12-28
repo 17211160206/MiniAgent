@@ -107,6 +107,7 @@ def manager(app, frame):
     def refresh(name=None):
         for selection in app.skill_choices.values():
             selection[:] = [n for n in selection if lib.get(n)]
+        app.save_skill_choices()
         app.refresh_context()
         listing.delete(0, "end")
         names[:] = sorted(n for n, s in lib._skills.items()

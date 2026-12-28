@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import locale
 import sys
 import http.client
 import tempfile
@@ -29,6 +30,17 @@ BLOCKED_COMMAND_PATTERNS = [
     r"\bshutdown\b",
     r"\btaskkill\s+/f\s+/im\s+system",
 ]
+
+def _decode_command(data):
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        encoding = locale.getpreferredencoding(False)
+        if os.name == "nt":
+            import ctypes
+            encoding = "cp%d" % (ctypes.windll.kernel32.GetConsoleOutputCP() or ctypes.windll.kernel32.GetOEMCP())
+        return data.decode(encoding, "replace")
+
 
 _UA = ("Mozilla/5.0 (Windows NT 6.1; Win64; x64) MiniAgent/0.1 "
        "(compatible; MSIE 9.0; Windows NT 6.1)")
@@ -334,16 +346,28 @@ def register_builtins(registry, ctx) -> List[str]:
                 raise ToolError("已拦截高危命令（命中规则 %s）" % pat)
         workdir = _guard(cwd) if cwd else workspace()
         try:
-            proc = subprocess.run(
-                command, shell=True, cwd=workdir,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                timeout=max(1, int(timeout)),
-            )
+            proc = subprocess.Popen(command, shell=True, cwd=workdir,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                output, _ = proc.communicate(timeout=max(1, int(timeout)))
+            except subprocess.TimeoutExpired:
+                # 先结束命令树，单独关掉 cmd 会留下它启动的程序。
+                if os.name == "nt" and proc.poll() is None:
+                    taskkill = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
+                    try:
+                        subprocess.run([taskkill, "/PID", str(proc.pid), "/T", "/F"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                raise
         except subprocess.TimeoutExpired:
             return "命令超时（%s 秒）" % timeout
         except Exception as exc:
             return "执行失败: %s: %s" % (type(exc).__name__, exc)
-        out = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else str(proc.stdout)
+        out = _decode_command(output)
         head = "[退出码 %d]\n" % proc.returncode
         return head + truncate(out, 6000)
 

@@ -74,6 +74,7 @@ class SlashMenu:
             chosen.append(name)
         elif toggle:
             chosen.remove(name)
+        self.app.save_skill_choices()
         self.app.refresh_context()
 
     def sync_chips(self, chosen):
@@ -132,6 +133,7 @@ class SlashMenu:
             chosen = self.app.rt.memory.chosen
             if not self.app.busy:
                 chosen[:] = [n for n in chosen if n not in removed]
+                self.app.save_skill_choices()
             self.app.refresh_context()
         self.update()
 

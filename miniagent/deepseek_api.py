@@ -152,6 +152,10 @@ def upload_file(cfg, path: str, purpose: Optional[str] = None) -> Dict[str, Any]
     add_line("--%s\r\n" % boundary)
     add_line('Content-Disposition: form-data; name="purpose"\r\n\r\n')
     add_line(purpose + "\r\n")
+    # 意外退出或离线时，云端也会自动回收附件。
+    for key, value in (("anchor", "created_at"), ("seconds", "86400")):
+        add_line("--%s\r\n" % boundary)
+        add_line('Content-Disposition: form-data; name="expires_after[%s]"\r\n\r\n%s\r\n' % (key, value))
     add_line("--%s\r\n" % boundary)
     ascii_name = filename.encode("ascii", "replace").decode("ascii").replace('"', "_")
     encoded_name = urllib.parse.quote(filename, safe="")

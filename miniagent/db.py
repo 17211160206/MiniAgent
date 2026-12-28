@@ -2,11 +2,13 @@
 """会话持久化（SQLite）：Win7 / Python 3.7 兼容，零第三方依赖。
 
 数据放在 ~/.miniagent/miniagent.db，与配置、日志同目录。
-任何异常都吞掉并返回安全默认值，绝不因为数据库问题让界面起不来。
+消息写入失败向调用方报告。
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -21,7 +23,7 @@ def db_path() -> str:
         if not os.path.isdir(home):
             os.makedirs(home)
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
     return os.path.join(home, "miniagent.db")
 
 
@@ -52,6 +54,13 @@ def init_db() -> bool:
             "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
             "kind TEXT NOT NULL, detail TEXT NOT NULL, ts REAL)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_traj_sid ON trajectory(session_id, id)")
+        # 协议记录和可见回复存在同一行，截断历史时不会拆散工具调用和结果。
+        if "meta" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
+            conn.execute("ALTER TABLE messages ADD COLUMN meta TEXT")
+        if "skills" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
+            conn.execute("ALTER TABLE sessions ADD COLUMN skills TEXT")
+        if "usage_json" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
+            conn.execute("ALTER TABLE sessions ADD COLUMN usage_json TEXT")
         # 老版本会话继续使用配置里的工作目录。
         if "workspace" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}:
             conn.execute("ALTER TABLE sessions ADD COLUMN workspace TEXT DEFAULT ''")
@@ -64,6 +73,7 @@ def init_db() -> bool:
         conn.close()
         return True
     except Exception:
+        logging.exception("数据库操作失败")
         return False
 
 
@@ -79,6 +89,7 @@ def list_sessions(limit: int = 60, query: str = "") -> List[Dict[str, Any]]:
         return [{"id": r[0], "title": r[1] or "新的对话", "model": r[2] or "",
                  "updated_at": r[3] or 0, "workspace": r[4] or ""} for r in rows]
     except Exception:
+        logging.exception("数据库操作失败")
         return []
 
 
@@ -89,6 +100,7 @@ def normalize_workspace(path: Any) -> str:
     try:
         return os.path.normpath(os.path.abspath(os.path.expanduser(text)))
     except Exception:
+        logging.exception("数据库操作失败")
         return text.rstrip("\\/") or text
 
 
@@ -136,6 +148,7 @@ def ensure_workspace(path: Any, name: Optional[str] = None,
         conn.close()
         return True
     except Exception:
+        logging.exception("数据库操作失败")
         return False
 
 
@@ -150,6 +163,7 @@ def list_workspaces() -> List[Dict[str, Any]]:
                  "pinned": bool(r[2]), "collapsed": bool(r[3]), "hidden": bool(r[4]),
                  "position": r[5] or 0, "updated_at": r[6] or 0} for r in rows]
     except Exception:
+        logging.exception("数据库操作失败")
         return []
 
 
@@ -176,7 +190,7 @@ def backfill_workspaces(default_workspace: str = "") -> None:
         conn.commit()
         conn.close()
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
 
 
 def _set_ws_field(path: Any, field: str, value: Any) -> None:
@@ -192,7 +206,7 @@ def _set_ws_field(path: Any, field: str, value: Any) -> None:
             conn.commit()
         conn.close()
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
 
 
 def rename_workspace(path: Any, name: str) -> None:
@@ -220,10 +234,10 @@ def remove_workspace(path: Any) -> None:
             conn.commit()
         conn.close()
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
 
 
-def delete_sessions_in_workspace(path: Any, default_workspace: str = "") -> List[str]:
+def delete_sessions_in_workspace(path: Any, default_workspace: str = "", release=None) -> List[str]:
     """删除显式属于某项目的会话；只有目标恰好是默认目录时才顺带清 workspace='' 的老会话。"""
     target_key = workspace_key(path)
     default_key = workspace_key(default_workspace) if default_workspace else ""
@@ -239,9 +253,12 @@ def delete_sessions_in_workspace(path: Any, default_workspace: str = "") -> List
                 doomed.append(sid)
         conn.close()
     except Exception:
+        logging.exception("数据库操作失败")
         return []
     for sid in doomed:
-        delete_session(sid)
+        ids = delete_session(sid)
+        if release:
+            release(ids)
     return doomed
 
 
@@ -267,6 +284,7 @@ def create_session(title: str = "新的对话", model: str = "", workspace: str 
             ensure_workspace(workspace, unhide=True, expand=False)
         return sid
     except Exception:
+        logging.exception("数据库操作失败")
         return None
 
 
@@ -278,7 +296,7 @@ def rename_session(sid: str, title: str) -> None:
         conn.commit()
         conn.close()
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
 
 
 def touch_session(sid: str) -> None:
@@ -288,35 +306,77 @@ def touch_session(sid: str) -> None:
         conn.commit()
         conn.close()
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
 
 
-def delete_session(sid: str) -> None:
+def _remove_history(sid, delete=False):
+    conn = _connect()
     try:
-        conn = _connect()
-        conn.execute("DELETE FROM messages WHERE session_id=?", (sid,))
-        conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
-        conn.commit()
+        with conn:
+            conn.execute("DELETE FROM trajectory WHERE session_id=?", (sid,))
+            # 只清理上传接口返回的 ID，不能根据用户输入的标记删除云端文件。
+            rows = conn.execute("SELECT meta FROM messages WHERE session_id=? AND role='user' AND meta IS NOT NULL", (sid,))
+            ids = [fid for row in rows for fid in json.loads(row[0]).get("uploads", [])]
+            conn.execute("DELETE FROM messages WHERE session_id=?", (sid,))
+            if delete:
+                conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            else:
+                conn.execute("UPDATE sessions SET usage_json=NULL, updated_at=? WHERE id=?", (time.time(), sid))
+        return ids
+    finally:
         conn.close()
-    except Exception:
-        pass
+
+
+def delete_session(sid):
+    ids = _remove_history(sid, delete=True)
     try:
         shutil.rmtree(os.path.join(os.path.dirname(db_path()), "sessions", str(sid)),
                       ignore_errors=True)
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
+    return ids
 
 
-def add_message(sid: str, role: str, content: str) -> None:
+def add_message(sid, role, content, meta=None):
+    conn = _connect()
     try:
-        conn = _connect()
-        conn.execute("INSERT INTO messages (session_id, role, content, ts) VALUES (?, ?, ?, ?)",
-                     (sid, str(role), str(content or ""), time.time()))
-        conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (time.time(), sid))
-        conn.commit()
+        with conn:
+            now = time.time()
+            conn.execute("INSERT INTO messages (session_id,role,content,ts,meta) VALUES (?,?,?,?,?)",
+                         (sid, role, content or "", now, json.dumps(meta, ensure_ascii=False) if meta else None))
+            if not conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, sid)).rowcount:
+                raise ValueError("会话不存在")
+    finally:
         conn.close()
-    except Exception:
-        pass
+
+
+def session_usage(sid, sample=None):
+    from .usage import accumulate
+    conn = _connect()
+    try:
+        with conn:
+            if sample is not None:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT usage_json FROM sessions WHERE id=?", (sid,)).fetchone()
+            total = json.loads(row[0]) if row and row[0] else {}
+            if row and sample is not None:
+                accumulate(total, sample)
+                conn.execute("UPDATE sessions SET usage_json=? WHERE id=?", (json.dumps(total), sid))
+            return total
+    finally:
+        conn.close()
+
+
+def session_skills(sid, names=None):
+    conn = _connect()
+    try:
+        if names is None:
+            row = conn.execute("SELECT skills FROM sessions WHERE id=?", (sid,)).fetchone()
+            return json.loads(row[0]) if row and row[0] else []
+        with conn:
+            conn.execute("UPDATE sessions SET skills=? WHERE id=?", (json.dumps(names), sid))
+    finally:
+        conn.close()
 
 
 def recent_messages(sid: str, limit: int, offset: int = 0) -> List[Dict[str, str]]:
@@ -340,18 +400,12 @@ def list_messages(sid: str) -> List[Dict[str, str]]:
         conn.close()
         return [{"role": r[0], "content": r[1]} for r in rows]
     except Exception:
+        logging.exception("数据库操作失败")
         return []
 
 
-def clear_messages(sid: str) -> None:
-    try:
-        conn = _connect()
-        conn.execute("DELETE FROM messages WHERE session_id=?", (sid,))
-        conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (time.time(), sid))
-        conn.commit()
-        conn.close()
-    except Exception:
-        pass
+def clear_messages(sid):
+    return _remove_history(sid)
 
 
 def add_trace(sid: str, kind: str, detail: str) -> None:
@@ -363,7 +417,7 @@ def add_trace(sid: str, kind: str, detail: str) -> None:
         conn.commit()
         conn.close()
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
 
 
 def list_trace(sid: str, limit: int = 200) -> List[Dict[str, str]]:
@@ -376,6 +430,7 @@ def list_trace(sid: str, limit: int = 200) -> List[Dict[str, str]]:
         conn.close()
         return [{"kind": r[0], "detail": r[1]} for r in reversed(rows)]
     except Exception:
+        logging.exception("数据库操作失败")
         return []
 
 
@@ -386,19 +441,20 @@ def clear_trace(sid: str) -> None:
         conn.commit()
         conn.close()
     except Exception:
-        pass
+        logging.exception("数据库操作失败")
 
 
 if __name__ == "__main__":
     print("db:", db_path(), "init:", init_db())
 
 
-def active_context(sid, limit):
+def active_context(sid, limit, detailed=False):
     conn = _connect()
     try:
         boundary, summary = conn.execute(
             "SELECT boundary, body FROM summaries WHERE session_id=?", (sid,)).fetchone() or (0, "")
-        rows = conn.execute("SELECT id, role, content FROM messages WHERE session_id=? AND id>? "
+        fields = "id, role, content, meta" if detailed else "id, role, content"
+        rows = conn.execute("SELECT " + fields + " FROM messages WHERE session_id=? AND id>? "
                             "ORDER BY id DESC LIMIT ?", (sid, boundary, limit or -1)).fetchall()
         return summary, list(reversed(rows))
     finally:

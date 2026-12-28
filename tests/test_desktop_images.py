@@ -79,6 +79,20 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(next_llm.seen_messages[-3]["content"], "看图")
         self.assertEqual(next_llm.seen_messages[-1]["content"], "还有")
 
+    def test_latest_saved_image_and_document(self):
+        item = attachments.save_image(self.sid, str(self.image))
+        mem = Memory(str(self.base), session=self.sid)
+        agent = Agent({}, Registry(), MockLLM({}), mem)
+        mem.add("user", "[[file:old|a]]")
+        mem.add("user", "看图", {"images": [item["name"]]})
+        mem.add("user", "[[file:new|b]]")
+        history = agent.build_messages("继续")
+        self.assertIsInstance(history[1]["content"], str)
+        self.assertEqual(history[2]["content"][-1]["type"], "image_url")
+        self.assertEqual(history[3]["content"][-1]["file_id"], "new")
+        mem._messages[-1]["expires"] = 1
+        self.assertIsInstance(agent.build_messages("继续")[3]["content"], str)
+
     def test_ollama_messages(self):
         msgs = [{"role": "user", "content": [
             {"type": "text", "text": "看图"},

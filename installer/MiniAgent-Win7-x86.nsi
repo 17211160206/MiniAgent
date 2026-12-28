@@ -38,6 +38,16 @@ Section "MiniAgent"
 SectionEnd
 
 Section "Uninstall"
+  ; 卸载前检查嵌入式运行库是否被占用，避免删到一半才失败。
+  IfFileExists "$INSTDIR\app\python\python37.dll" 0 ready
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\app\python\python37.dll", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r0'
+  StrCmp $0 -1 0 unlocked
+  MessageBox MB_OK|MB_ICONEXCLAMATION "请先退出 MiniAgent 和离线自检，再执行卸载。" /SD IDOK
+  Abort
+  unlocked:
+  System::Call 'kernel32::CloseHandle(p r0)'
+  ready:
+  Delete "$INSTDIR\app\selfcheck.txt"
   Delete "$DESKTOP\MiniAgent.lnk"
   Delete "$SMPROGRAMS\MiniAgent\MiniAgent.lnk"
   Delete "$SMPROGRAMS\MiniAgent\离线自检.lnk"

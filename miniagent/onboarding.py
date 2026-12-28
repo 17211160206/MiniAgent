@@ -300,7 +300,10 @@ def test_connection(cfg: Any, timeout: int = 5) -> Dict[str, Any]:
         headers = {"Authorization": "Bearer " + str(cfg.get("api_key", "") or "")}
     req = urllib.request.Request(url, headers=headers)
     try:
-        resp = urllib.request.urlopen(req, timeout=timeout)
+        from .llm import BaseLLM
+        client = BaseLLM(cfg)
+        client.timeout = timeout
+        resp = client._open(req, url, None)
         try:
             resp.read(2048)
         finally:

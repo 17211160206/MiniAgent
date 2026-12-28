@@ -22,6 +22,69 @@ class WorkspaceTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_replay_after_reload_and_compression(self):
+        import time
+        from miniagent.llm import LLMResponse, MockLLM, ToolCall
+        app = self.make_app()
+        llm = app.rt.agent.llm = MockLLM({}, [
+            LLMResponse("", [ToolCall("get_time", {}, "abc")], reasoning_content="one"),
+            LLMResponse("完成", reasoning_content="two")])
+        app.send("现在几点")
+        end = time.monotonic() + 5
+        while app.busy and time.monotonic() < end:
+            app.root.update()
+        self.assertFalse(app.busy)
+        sid = app.current_sid
+        app._sync_memory(sid)
+        messages = app.rt.agent.build_messages("追问")
+        self.assertEqual(messages[-4]["reasoning_content"], "one")
+        self.assertEqual(messages[-3]["tool_call_id"], "abc")
+        self.assertEqual(messages[-2]["reasoning_content"], "two")
+        self.assertFalse(Path(app.rt.memory.path).exists())
+        self.assertFalse(d.db.list_trace(sid))
+        rows = d.db.active_context(sid, 40)[1]
+        d.db.save_summary(sid, rows[-1][0], "历史")
+        app._sync_memory(sid)
+        self.assertEqual(len(app.rt.agent.build_messages("追问")), 2)
+
+    def test_clear_only_owned_uploads_and_trace(self):
+        d.db.init_db()
+        sid = d.db.create_session()
+        d.db.add_message(sid, "user", "[[file:other|abc]]", {"uploads": ["mine"]})
+        d.db.add_trace(sid, "step", "1")
+        self.assertEqual(d.db.clear_messages(sid), ["mine"])
+        self.assertFalse(d.db.list_trace(sid))
+        d.db.delete_session(sid)
+        with self.assertRaises(ValueError):
+            d.db.add_message(sid, "user", "failed")
+        self.assertFalse(d.db.list_messages(sid))
+
+    def test_session_usage_sidebar(self):
+        app = self.make_app()
+        sid = app.current_sid
+        sample = dict(prompt=200, hit=120, output=30, elapsed=2, first=0.4)
+        app._render("model_usage", (sid, sample))
+        def labels():
+            return [w.cget("text") for w in app.usage_values]
+        self.assertEqual(labels(), ["30", "60.0%", "200", "15.0 tok/s"])
+        self.assertIn("0.4s", app.speed_label.cget("text"))
+        app._load_session(d.db.create_session())
+        self.assertEqual(labels(), ["—"] * 4)
+        app._render("model_usage", (sid, sample))
+        self.assertEqual(labels(), ["—"] * 4)
+        app._load_session(sid)
+        self.assertEqual(labels(), ["60", "60.0%", "400", "15.0 tok/s"])
+        app.clear_chat()
+        self.assertEqual(labels(), ["—"] * 4)
+        self.assertFalse(d.db.session_usage(sid))
+
+    def test_command_decoding(self):
+        from miniagent.builtin import _decode_command
+        self.assertEqual(_decode_command("中文".encode("utf8")), "中文")
+        if os.name == "nt":
+            with patch("ctypes.windll.kernel32.GetConsoleOutputCP", return_value=936):
+                self.assertEqual(_decode_command("文件".encode("gbk")), "文件")
+
     def test_upgrade_existing_db(self):
         conn = sqlite3.connect(d.db.db_path())
         conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY,title TEXT,model TEXT,created_at REAL,updated_at REAL)")
@@ -34,6 +97,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(d.db.session_workspace("old"), "")
 
     def make_app(self):
+        # 在主线程回收已经销毁的 Tk 窗口，避免后续网络线程触发 Tcl 析构。
+        import gc
+        self.addCleanup(gc.collect)
         cfg = d.Config()
         cfg.set("provider", "mock")
         cfg.set("workspace", str(self.a))
@@ -96,10 +162,15 @@ class WorkspaceTests(unittest.TestCase):
         root = app.root
         root.attributes("-alpha", 0)
         root.geometry("880x600")
+        app._render("model_usage", (app.current_sid, dict(
+            prompt=104800000, hit=103752000, output=498700, elapsed=3865, first=2.2)))
         root.deiconify()
         root.update()
         self.assertGreaterEqual(app.send_button.winfo_width(), app.send_button.winfo_reqwidth())
         self.assertGreater(app.input.winfo_width(), 200)
+        for label in app.usage_values + [app.speed_label]:
+            self.assertGreaterEqual(label.winfo_width(), label.winfo_reqwidth())
+        self.assertGreater(app._sess_canvas.winfo_height(), 80)
         app._clear_view()
         app._rich_answer("历史内容\n" * 120)
         root.update()

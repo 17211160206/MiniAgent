@@ -71,7 +71,7 @@ from miniagent.onboarding import (PRESETS, apply_setup, check_setup,
                                  test_connection)
 from miniagent.runtime import Runtime
 from miniagent import autostart
-from miniagent import db
+from miniagent import db, usage
 from miniagent import attachments
 from miniagent import deepseek_api
 
@@ -242,6 +242,9 @@ class _Tooltip(object):
                      padx=8, pady=4, wraplength=320, justify="left").pack()
             x = self.widget.winfo_rootx()
             y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            tw.update_idletasks()
+            if y + tw.winfo_reqheight() > self.widget.winfo_screenheight() - 48:
+                y = max(0, self.widget.winfo_rooty() - tw.winfo_reqheight() - 4)
             tw.geometry("+%d+%d" % (x, y))
             self.tw = tw
         except Exception:
@@ -1184,6 +1187,7 @@ class DesktopApp(object):
             wrap.bind("<Button-1>", lambda event: cmd())
             return btn
 
+        self._build_usage(foot)
         set_btn = footer_card_btn("设置", self.open_settings)
         _Tooltip(set_btn, "通用、模型服务与技能管理")
         self.balance_label = tk.Label(foot, textvariable=self.balance_var, font=FONT_SMALL,
@@ -1851,7 +1855,7 @@ class DesktopApp(object):
             db.hide_workspace(path)
             self._refresh_sessions()
             return
-        deleted = set(db.delete_sessions_in_workspace(path, self._default_workspace()))
+        deleted = set(db.delete_sessions_in_workspace(path, self._default_workspace(), self._release_docs))
         db.hide_workspace(path)
         for sid in deleted:
             self.drafts.pop(sid, None)
@@ -2084,6 +2088,47 @@ class DesktopApp(object):
             return dismiss(self)
         return show(self, self.busy and bool(self.last_usage))
 
+    def _build_usage(self, foot):
+        panel = tk.Frame(foot, bg=SIDE_BG)
+        panel.pack(fill="x", pady=(0, 7))
+        self.usage_values = []
+        self.usage_tips = []
+        for i, caption in enumerate(("输出", "缓存命中", "输入", "速度")):
+            row, col = divmod(i, 2)
+            panel.columnconfigure(col, weight=1, uniform="metrics")
+            label = tk.Label(panel, text=caption, bg=SIDE_BG, fg=SIDE_DIM,
+                             font=("Microsoft YaHei", 8), anchor="w", pady=0)
+            label.grid(row=row * 2, column=col, sticky="ew", pady=(3 if row else 0, 0))
+            if i == 3:
+                self.speed_label = label
+            value = tk.Label(panel, text="—", bg=SIDE_BG, anchor="w", pady=0,
+                             font=("Consolas", 11, "bold"), fg=SIDE_ACCENT if i == 1 else SIDE_INK)
+            value.grid(row=row * 2 + 1, column=col, sticky="ew")
+            self.usage_values.append(value)
+            self.usage_tips.extend([_Tooltip(label, ""), _Tooltip(value, "")])
+
+    def _refresh_usage(self, sid, sample=None):
+        try:
+            total = db.session_usage(sid, sample)
+        except Exception as exc:
+            write_log("用量统计失败：%s" % exc)
+            total = {}
+        if sid != self.current_sid:
+            return
+        values, caption, hint = usage.display(total)
+        self.speed_label.config(text=caption)
+        for label, value in zip(self.usage_values, values):
+            label.config(text=value)
+        for tip in self.usage_tips:
+            tip.text = hint
+
+    def save_skill_choices(self):
+        if self.current_sid:
+            try:
+                db.session_skills(self.current_sid, self.rt.memory.chosen)
+            except Exception as exc:
+                messagebox.showerror(APP_TITLE, "技能选择未保存。%s" % exc, parent=self.root)
+
     def refresh_context(self):
         from miniagent.context import breakdown, capacity
         from miniagent.context_panel import fmt, dismiss
@@ -2105,19 +2150,21 @@ class DesktopApp(object):
             mem.track_context = True
             mem.summary = ""
             mem._messages = []
-            mem.chosen = self.skill_choices.setdefault(sid, [])
+            mem.sqlite_only = True
+            if sid not in self.skill_choices:
+                self.skill_choices[sid] = db.session_skills(sid)
+            mem.chosen = self.skill_choices[sid]
             mem.chosen[:] = [n for n in mem.chosen if self.rt.skills.get(n)]
-            mem.summary, rows = db.active_context(sid, mem.max_history)
-            msgs = [{"role": role, "content": text} for _, role, text in rows]
+            mem.summary, rows = db.active_context(sid, mem.max_history, detailed=True)
             mem.name = sid
             mem.path = os.path.join(mem.session_dir, sid + ".jsonl")
-            mem._messages = []
-            for m in msgs:
-                content = m["content"]
-                if m["role"] == "user" and "[[img:" in content:
-                    text, names = attachments.split_markers(content)
-                    content = text or ("（之前发过 %d 张图片）" % len(names))
-                mem._messages.append({"role": m["role"], "content": content})
+            for _, role, content, raw in rows:
+                meta = json.loads(raw) if raw else {}
+                if role == "user" and "[[img:" in content:
+                    content, names = attachments.split_markers(content)
+                    content = content or "请看图片"
+                    meta.setdefault("images", names)
+                mem._messages.append(dict(meta, role=role, content=content))
             self.refresh_context()
         except Exception as exc:
             write_log("切换会话记忆失败：%s" % exc)
@@ -2149,10 +2196,12 @@ class DesktopApp(object):
         self.workspace_var.set("目录  " + (short if len(short) < 38 else "…" + short[-36:]))
         self.session_grants.clear()
         self.current_sid = sid
+        self._release_docs([d["file_id"] for d in self.doc_attachments])
         self.attachments = []
         self.doc_attachments = []
         self._refresh_attachments()
         self._sync_memory(sid)
+        self._refresh_usage(sid)
         self.latest_size = PAGE_SIZE
         self._show_page(0)
         self._refresh_sessions()
@@ -2325,12 +2374,27 @@ class DesktopApp(object):
         finally:
             self.events.put(("doc_upload_done", None))
 
+    def _release_docs(self, ids):
+        if not ids:
+            return
+        cfg = self.rt.cfg
+
+        def cleanup():
+            for fid in ids:
+                try:
+                    if not deepseek_api.delete_file(cfg, fid):
+                        write_log("云端文档未删除，将等待自动过期")
+                except Exception as exc:
+                    write_log("云端文档清理失败：%s" % type(exc).__name__)
+
+        threading.Thread(target=cleanup, daemon=True).start()
+
     def remove_document(self, index: int) -> None:
         if self.doc_uploading:
             messagebox.showinfo(APP_TITLE, "文档还在上传解析，稍等一下。", parent=self.root)
             return
         if 0 <= index < len(self.doc_attachments):
-            self.doc_attachments.pop(index)
+            self._release_docs([self.doc_attachments.pop(index)["file_id"]])
             self._refresh_attachments()
 
     def choose_images(self) -> None:
@@ -2436,7 +2500,7 @@ class DesktopApp(object):
         if not messagebox.askyesno(APP_TITLE, "确定删除这个会话？不可恢复。",
                                    parent=self.root):
             return
-        db.delete_session(sid)
+        self._release_docs(db.delete_session(sid))
         self.drafts.pop(sid, None)
         if sid == self.current_sid:
             self.input.delete("1.0", "end")
@@ -3143,7 +3207,6 @@ class DesktopApp(object):
         block: Dict[str, Any] = {
             "id": idx, "head_tag": head_tag, "body_tag": body_tag, "head_start": start,
             "chars": 0, "truncated": False, "collapsed": False, "closed": False,
-            "sample": "",
         }
         t.tag_bind(head_tag, "<Button-1>", lambda e, b=block: self._toggle_thought(b))
         t.configure(state=state)
@@ -3169,8 +3232,6 @@ class DesktopApp(object):
             block["truncated"] = True
         if not chunk:
             return
-        if len(block["sample"]) < 400:
-            block["sample"] += chunk[:400 - len(block["sample"])]
         t = self.text
         follow = not getattr(self, "rendering_page", False) and t.yview()[1] >= 0.99
         state = t.cget("state")
@@ -3205,8 +3266,6 @@ class DesktopApp(object):
         except Exception:
             pass
         self._set_thought_head(block, True)
-        if self.current_sid and block["chars"]:
-            db.add_trace(self.current_sid, "thought", _brief(block["sample"], 400))
 
     def _toggle_thought(self, block: Dict[str, Any]) -> str:
         if not block.get("closed"):
@@ -3403,6 +3462,9 @@ class DesktopApp(object):
 
     # ── 事件渲染 ──
     def _render(self, kind: str, data: Any) -> None:
+        if kind == "model_usage":
+            self._refresh_usage(*data)
+            return
         if kind == "context_usage":
             self.last_usage = data
             return
@@ -3415,9 +3477,12 @@ class DesktopApp(object):
                 self.doc_attachments.append({
                     "file_id": fid, "name": name, "path": str(info.get("path") or ""),
                     "purpose": str(item.get("purpose") or ""),
+                    "expires": item.get("expires_at") or time.time() + 86400,
                 })
                 self._refresh_attachments()
-                self._append_hint("文档已解析好：" + name)
+                self._append_hint("文档已解析好（云端保留 24 小时）：" + name)
+            elif fid:
+                self._release_docs([fid])
             return
         if kind == "doc_error":
             info = data if isinstance(data, dict) else {}
@@ -3472,16 +3537,11 @@ class DesktopApp(object):
             self._close_thought()
         elif kind == "trajectory":
             self._append_hint("· 思考：" + _brief(data, 200))
-            if self.current_sid:
-                db.add_trace(self.current_sid, "thought", _brief(data, 400))
         elif kind == "step":
             info = data if isinstance(data, dict) else {}
             self.current_step = int(info.get("step", 1) or 1)
             self.step_max = int(info.get("max", 1) or 1)
             self._set_status("正在处理 · 第 %d / %d 步" % (self.current_step, self.step_max))
-            if self.current_sid:
-                db.add_trace(self.current_sid, "plan",
-                             "进入第 %d 步（共 %d 步）" % (self.current_step, self.step_max))
         elif kind == "draft":
             self._close_thought()
             self._set_status("正在根据文件生成正文…")
@@ -3491,20 +3551,11 @@ class DesktopApp(object):
             self._close_answer()
             self._close_thought()
             name = str(info.get("name", "") or "")
-            line = "第 %d 步 · %s" % (self.current_step or 1,
-                                    friendly_tool(name, info.get("arguments")))
-            if info.get("risky"):
-                line += "（需要你确认）"
             self._tool_card(name, info.get("arguments"), bool(info.get("risky")))
-            if self.current_sid:
-                db.add_trace(self.current_sid, "action", line)
         elif kind == "tool_result":
             info = data if isinstance(data, dict) else {}
-            out = _brief(info.get("output", ""), 150)
             if not self._finish_tool_card(info):
                 self._tool_result(info)
-            if self.current_sid:
-                db.add_trace(self.current_sid, "observation", out)
         elif kind == "error":
             self._close_answer()
             self._close_thought()
@@ -3542,8 +3593,6 @@ class DesktopApp(object):
         self._close_thought()
         if final and not self.error_shown:
             self.last_reply = final
-        if final and self.current_sid:
-            db.add_trace(self.current_sid, "final", _brief(final, 400))
         if self.answer_started:
             self._close_answer(final)
         elif final and not self.error_shown:
@@ -3552,17 +3601,21 @@ class DesktopApp(object):
         if self.current_sid and not self.error_shown:
             answer = (final or "").strip() or "".join(self.answer_buf).strip()
             if answer:
-                db.add_message(self.current_sid, "assistant", answer)
-                self.page_count += 1
-                self._refresh_sessions()
+                last = self.rt.memory._messages[-1:] or [{}]
+                protocol = last[0].get("protocol") if last[0].get("role") == "assistant" else None
+                try:
+                    db.add_message(self.current_sid, "assistant", answer,
+                                   {"protocol": protocol} if protocol else None)
+                    self.page_count += 1
+                    self._refresh_sessions()
+                except Exception as exc:
+                    messagebox.showerror(APP_TITLE, "回复未能保存，请复制留存。%s" % exc, parent=self.root)
         if self.page_count > PAGE_SIZE:
             self.latest_size = self.page_count
-        mem = self.rt.memory
-        if mem.max_history > 0:
-            del mem._messages[:-mem.max_history]
+        if self.current_sid:
+            self._sync_memory(self.current_sid)
         self.answer_buf = []
         self.busy = False
-        self.refresh_context()
         self.model_box.configure(state="readonly")
         self.effort_box.configure(state="readonly")
         self.perm_box.configure(state="readonly")
@@ -3751,9 +3804,21 @@ class DesktopApp(object):
         if docs:
             store_text = attachments.add_doc_markers(store_text, docs)
         agent_content = attachments.add_doc_markers(content, docs) if docs else content
+        if not self.current_sid:
+            return messagebox.showerror(APP_TITLE, "无法保存消息，请先创建会话。", parent=self.root)
         if self.page_index or self.page_count >= PAGE_SIZE:
             self.latest_size = PAGE_SIZE
             self._show_page(0)
+        meta = {"images": names} if names else {}
+        if docs:
+            meta["uploads"] = [d["file_id"] for d in docs]
+            meta["expires"] = min(d["expires"] for d in docs)
+            if meta["expires"] <= time.time():
+                return messagebox.showerror(APP_TITLE, "文档已过期，请移除后重新添加。", parent=self.root)
+        try:
+            db.add_message(self.current_sid, "user", store_text, meta)
+        except Exception as exc:
+            return messagebox.showerror(APP_TITLE, "消息保存失败，尚未发送。%s" % exc, parent=self.root)
         if not self.page_count:
             self._clear_view()
         self.text.see("end")
@@ -3764,11 +3829,9 @@ class DesktopApp(object):
         self._refresh_attachments()
         self._append_user(store_text)
         first_turn = self.page_count == 0
-        if self.current_sid:
-            db.add_message(self.current_sid, "user", store_text)
-            if first_turn:
-                db.rename_session(self.current_sid, content[:24])
-                self._refresh_sessions()
+        if first_turn:
+            db.rename_session(self.current_sid, content[:24])
+            self._refresh_sessions()
         self.page_count += 1
         self.pending_final = ""
         self.stop_requested.clear()
@@ -3810,15 +3873,16 @@ class DesktopApp(object):
             agent = self.rt.agent
             if agent is None:
                 raise RuntimeError("运行时还没准备好")
-            if plan:
-                agent.run_reviewed_plan(
-                    content, lambda text: self._ask(text, "plan", plan=True),
-                    self.stop_requested.is_set)
-                return
-            urls = [attachments.image_data_url(path) for path in (image_paths or [])]
-            agent.chat(content, stream=bool(self.rt.cfg.get("stream", True)),
-                       cancelled=self.stop_requested.is_set, images=urls or None,
-                       want_title=bool(want_title))
+            with usage.track(self.events, self.current_sid):
+                if plan:
+                    agent.run_reviewed_plan(
+                        content, lambda text: self._ask(text, "plan", plan=True),
+                        self.stop_requested.is_set)
+                    return
+                urls = [attachments.image_data_url(path) for path in (image_paths or [])]
+                agent.chat(content, stream=bool(self.rt.cfg.get("stream", True)),
+                           cancelled=self.stop_requested.is_set, images=urls or None,
+                           want_title=bool(want_title))
         except Exception as exc:
             write_log("对话线程异常：\n" + traceback.format_exc())
             self.events.put(("error", str(exc)))
@@ -3832,8 +3896,8 @@ class DesktopApp(object):
             return
         self.session_grants.clear()
         if self.current_sid:
-            self.skill_choices.pop(self.current_sid, None)
-            db.clear_messages(self.current_sid)
+            self._release_docs(db.clear_messages(self.current_sid))
+            self._refresh_usage(self.current_sid)
             self.last_reply = ""
             self._sync_memory(self.current_sid)
         self.page_index = self.page_count = 0

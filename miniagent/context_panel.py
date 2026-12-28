@@ -98,7 +98,9 @@ def review(app, parent, restore=False):
         results = queue.Queue()
         def worker():
             try:
-                results.put(summarize(app.rt.agent.llm, previous, source))
+                from .usage import track
+                with track(app.events, sid):
+                    results.put(summarize(app.rt.agent.llm, previous, source))
             except Exception as exc:
                 results.put(exc)
         def poll():

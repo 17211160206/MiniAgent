@@ -113,7 +113,12 @@ def setup(ctx):
         :param path: 目录路径
         :param top: 显示前几名
         """
-        base = path if os.path.isabs(path) else os.path.join(workspace, path)
+        base = os.path.abspath(os.path.join(workspace, path))
+        try:
+            if os.path.normcase(os.path.commonpath([workspace, base])) != os.path.normcase(workspace):
+                return "错误：只能统计工作目录内的文件"
+        except ValueError:
+            return "错误：只能统计工作目录内的文件"
         agg = {}
         for root, _dirs, files in os.walk(base):
             for f in files:

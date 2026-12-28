@@ -30,6 +30,8 @@ def check():
             if key.startswith("MINIAGENT_") or key == "OPENAI_API_KEY":
                 os.environ.pop(key)
         for name, title in (("workspace", "原生窗口、会话与工作目录"),
+                            ("images", "图片附件"),
+                            ("protocol", "多轮对话和工具协议"),
                             ("plan", "计划、审批和停止"),
                             ("skills_context", "技能管理与上下文压缩"),
                             ("office", "Word 和 Excel 读写"),

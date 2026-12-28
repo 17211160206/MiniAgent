@@ -19,12 +19,14 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
 from .util import LOG, truncate
+from .usage import RequestMeter
 
 
 class ToolCall(object):
     def __init__(self, name: str, arguments: Dict[str, Any], call_id: Optional[str] = None):
         self.name = name
         self.arguments = arguments or {}
+        self.raw_arguments = None
         self.id = call_id or ("call_%s" % id(self))
 
     def __repr__(self) -> str:  # pragma: no cover
@@ -175,12 +177,18 @@ class OpenAICompatLLM(BaseLLM):
             payload["title"] = {"enabled": True}
         url = self.base + "/chat/completions"
         if stream:
+            if self._direct_host(self.base) or self.cfg.get("stream_include_usage", False):
+                payload["stream_options"] = {"include_usage": True}
             return self._stream(url, payload, on_delta, on_reasoning)
+        meter = RequestMeter()
         resp = self._post_json(url, payload, self._headers())
         body = json.loads(resp.read().decode("utf-8", "replace"))
+        meter.finish(body.get("usage"))
         return self._parse(body)
 
     def _stream(self, url: str, payload: Dict[str, Any], on_delta, on_reasoning=None) -> LLMResponse:
+        meter = RequestMeter()
+        usage = None
         resp = self._post_json(url, payload, self._headers(), stream=True)
         content_parts: List[str] = []
         calls: Dict[int, Dict[str, Any]] = {}
@@ -207,10 +215,14 @@ class OpenAICompatLLM(BaseLLM):
                     raise LLMError("模型数据格式损坏，本次响应已中止") from exc
                 if chunk.get("error"):
                     raise LLMError("模型服务返回错误：%s" % truncate(chunk["error"], 300))
+                # DeepSeek 放在结束块，其他服务可能另发一个 choices 为空的块。
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
                 delta = choices[0].get("delta") or {}
+                meter.delta(delta)
                 finish = choices[0].get("finish_reason") or finish
                 title_piece = delta.get("title")
                 if isinstance(title_piece, str) and title_piece:
@@ -245,6 +257,7 @@ class OpenAICompatLLM(BaseLLM):
         # 断线时即使收到一段语法完整的工具参数，也不能据此执行。
         if not done and not finish:
             raise LLMError("连接中断，模型回复不完整，请重试")
+        meter.finish(usage)
         if finish in ("length", "content_filter"):
             raise LLMError("模型回复被截断，请缩小任务范围后重试")
         tool_calls = []
@@ -257,6 +270,7 @@ class OpenAICompatLLM(BaseLLM):
             if not slot["name"] or not isinstance(args, dict):
                 raise LLMError("工具名称或参数格式错误，已取消执行")
             tool_calls.append(ToolCall(slot["name"], args, slot["id"]))
+            tool_calls[-1].raw_arguments = slot["args"]
         return LLMResponse("".join(content_parts), tool_calls, finish_reason=finish,
                            reasoning_content="".join(reasoning) if reasoning else None,
                            title=("".join(title_parts) or None))
@@ -280,6 +294,8 @@ class OpenAICompatLLM(BaseLLM):
             if not fn.get("name") or not isinstance(args, dict):
                 raise LLMError("工具名称或参数格式错误，已取消执行")
             calls.append(ToolCall(fn["name"], args, tc.get("id")))
+            if isinstance(raw_args, str):
+                calls[-1].raw_arguments = raw_args
         return LLMResponse(msg.get("content") or "", calls, raw=body,
                            reasoning_content=msg.get("reasoning_content"),
                            finish_reason=choices[0].get("finish_reason", ""),
@@ -319,11 +335,14 @@ class OllamaLLM(BaseLLM):
         url = self.base + "/api/chat"
         if stream:
             return self._stream(url, payload, on_delta, on_reasoning)
+        meter = RequestMeter()
         resp = self._post_json(url, payload, {"Content-Type": "application/json"})
         body = json.loads(resp.read().decode("utf-8", "replace"))
+        meter.finish(body)
         return self._parse(body)
 
     def _stream(self, url, payload, on_delta, on_reasoning=None) -> LLMResponse:
+        meter = RequestMeter()
         resp = self._post_json(url, payload, {"Content-Type": "application/json"}, stream=True)
         parts: List[str] = []
         thinking: List[str] = []
@@ -338,6 +357,7 @@ class OllamaLLM(BaseLLM):
                 except Exception:
                     continue
                 msg = chunk.get("message") or {}
+                meter.delta(msg)
                 thought_piece = msg.get("thinking")
                 if isinstance(thought_piece, str) and thought_piece:
                     thinking.append(thought_piece)
@@ -358,6 +378,7 @@ class OllamaLLM(BaseLLM):
                             args = {"_raw": args}
                     calls.append(ToolCall(fn.get("name", ""), args or {}))
                 if chunk.get("done"):
+                    meter.finish(chunk)
                     break
         finally:
             try:
@@ -458,7 +479,12 @@ class MockLLM(BaseLLM):
         for m in messages:
             if m.get("role") == "user":
                 q = str(m.get("content", ""))
-        done_tools = sum(1 for m in messages if m.get("role") == "tool")
+        done_tools = 0
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                break
+            if m.get("role") == "tool":
+                done_tools += 1
         if "时间" in q or "日期" in q or "几点" in q:
             if done_tools == 0:
                 return LLMResponse("好的，我查一下当前时间。",

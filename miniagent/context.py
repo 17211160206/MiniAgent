@@ -26,7 +26,7 @@ def capacity(cfg):
 def breakdown(agent, messages=None, tools=None):
     from .agent import FALLBACK_INSTRUCTION
     if messages is None:
-        messages = agent.build_messages("")
+        messages = agent.build_messages("", replay_images=False)
         tools = agent.registry.schemas()
         if tools and agent.fallback_enabled:
             messages[0]["content"] += "\n\n" + FALLBACK_INSTRUCTION

@@ -107,6 +107,9 @@ class RenderTests(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def make_app(self):
+        # 在主线程回收已经销毁的 Tk 窗口，避免后续网络线程触发 Tcl 析构。
+        import gc
+        self.addCleanup(gc.collect)
         cfg = d.Config()
         cfg.set("provider", "mock")
         cfg.set("workspace", str(self.base))

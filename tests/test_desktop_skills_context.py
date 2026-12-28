@@ -203,6 +203,18 @@ class FeatureTests(unittest.TestCase):
         self.assertFalse(app.rt.memory.chosen)
         self.assertFalse(menu.chips)
 
+    def test_selection_survives_clear_and_reload(self):
+        app = self.make_app()
+        skill_panel.save(app.rt.skills, TEXT)
+        app.input.insert("end", "/skill:daily-report")
+        app.root.update()
+        app.slash_menu.accept()
+        self.assertEqual(d.db.session_skills(app.current_sid), ["daily-report"])
+        app.skill_choices.clear()
+        app.clear_chat()
+        app.root.update()
+        self.assertEqual(app.rt.memory.chosen, ["daily-report"])
+
     def test_inline_context(self):
         app = self.make_app()
         popup = app.open_context()

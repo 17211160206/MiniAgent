@@ -28,7 +28,8 @@ class Memory(object):
         if meta:
             record.update(meta)
         self._messages.append(record)
-        self._append(record)
+        if not getattr(self, "sqlite_only", False):
+            self._append(record)
         return record
 
     def _append(self, record: Dict[str, Any]) -> None:
