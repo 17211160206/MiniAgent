@@ -47,6 +47,23 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'portable'
           python -m zipfile -e $zip $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
+          $exe = 'MiniAgent-Desktop-x86-Setup.exe'
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { throw 'NSIS installation failed' }
+          }
+          $version = 'dev'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v[0-9]+(\.[0-9]+)*(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid version' }
+            $version = $env:GITHUB_REF_NAME
+          }
+          # Use a clean extraction before tests can write any local files.
+          & $nsis /V2 "/DMINIAGENT_STAGE=$dir" "/DMINIAGENT_OUTPUT=$PWD\$exe" "/DMINIAGENT_VERSION=$version" installer\MiniAgent-Win7-x86.nsi
+          if ($LASTEXITCODE) { throw 'Installer build failed' }
+          7z t $exe
+          if ($LASTEXITCODE) { throw 'Installer archive check failed' }
+          "$((Get-FileHash $exe).Hash)  $exe" | Set-Content "$exe.sha256" -Encoding ascii
           Push-Location $dir
           & .\python\python.exe -B -E -s -X utf8 tests\desktop_check.py
           if ($LASTEXITCODE) { throw 'Offline check failed' }
@@ -60,12 +77,14 @@ jobs:
           path: |
             MiniAgent-Desktop-x86.zip
             MiniAgent-Desktop-x86.zip.sha256
+            MiniAgent-Desktop-x86-Setup.exe
+            MiniAgent-Desktop-x86-Setup.exe.sha256
           if-no-files-found: error
           compression-level: 0
 
   draft:
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && !github.event.deleted && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -78,6 +97,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c MiniAgent-Desktop-x86.zip.sha256
+          sha256sum -c MiniAgent-Desktop-x86-Setup.exe.sha256
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --generate-notes --title "MiniAgent $GITHUB_REF_NAME" \
-            MiniAgent-Desktop-x86.zip MiniAgent-Desktop-x86.zip.sha256
+            --verify-tag --draft "${flags[@]}" --generate-notes --title "MiniAgent $GITHUB_REF_NAME" \
+            MiniAgent-Desktop-x86.zip MiniAgent-Desktop-x86.zip.sha256 \
+            MiniAgent-Desktop-x86-Setup.exe MiniAgent-Desktop-x86-Setup.exe.sha256
