@@ -121,6 +121,21 @@ python packaging/build_desktop_x86.py --runtime "D:\runtime\python37-x86" --ucrt
 
 [打包脚本](packaging/build_desktop_x86.py) 会检查运行库架构和 ZIP 完整性。分发前请在新目录解压，运行离线自检并验证目标系统上的启动和模型连接。打包会收录 `skills/` 目录，请先确认其中没有私人技能或敏感资料。
 
+<details>
+<summary>其他打包入口（维护旧版本时使用）</summary>
+
+以下路径均以仓库根目录为起点。发布上文介绍的桌面 x86 便携包时，只需使用 `packaging/build_desktop_x86.py`。
+
+| 用途 | 入口 |
+| --- | --- |
+| 桌面安装程序 | `installer/build_installer.bat` |
+| 旧版命令行和网页便携包 | `packaging/make_portable.bat` |
+| 旧版 Win7 命令行和网页便携包 | `packaging/make_portable_win7.bat` |
+| 仅检查旧版 Win7 源码兼容性 | `packaging/check_win7_compat.bat --src-only` |
+| 旧版 NSIS 安装程序 | `packaging/build_installer.bat` |
+
+</details>
+
 ## 常见问题
 
 **双击后没有窗口怎么办？**

@@ -1,0 +1,83 @@
+name: Windows x86 portable
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Python 3.7.9 x86 and build ZIP
+        shell: pwsh
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP 'python379'
+          $hashes = @{
+            core = '269E2773141B76EA9AF4B09CA3FA53684790B9F68AE0FEE75489502444E11426'
+            exe = 'B41A26A9F596440BFCC2B6F657D92A7EFBB01AC9D8B75EFD450BD0ED8738F65F'
+            lib = 'B7B2D56D56A8A04888DFAEEB1AF1DB81C2EF7E796F6FD85EC346EAA4A47408CE'
+            tcltk = 'B20999748CE4769644134EB0C0144AD3B7FA135265D3608415F6940EE7B0801F'
+          }
+          foreach ($part in 'core','exe','lib','tcltk') {
+            $msi = Join-Path $env:RUNNER_TEMP "$part.msi"
+            Invoke-WebRequest "https://www.python.org/ftp/python/3.7.9/win32/$part.msi" -OutFile $msi -MaximumRetryCount 3
+            if ((Get-FileHash $msi).Hash -ne $hashes[$part]) { throw "Invalid hash for $part" }
+            $argsList = "/a ""$msi"" /qn TARGETDIR=""$runtime"""
+            $p = Start-Process msiexec.exe -ArgumentList $argsList -Wait -PassThru -WindowStyle Hidden
+            if ($p.ExitCode) { throw "Cannot extract $part ($($p.ExitCode))" }
+          }
+          $redist = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Redist'
+          $ucrt = Get-Item "$redist\10.*\ucrt\DLLs\x86" -ErrorAction SilentlyContinue |
+            Sort-Object { [version]$_.Parent.Parent.Parent.Name } -Descending | Select-Object -First 1
+          if (!$ucrt) { throw 'Missing Windows SDK x86 UCRT' }
+          python packaging/build_desktop_x86.py --runtime $runtime --ucrt $ucrt.FullName --output MiniAgent-Desktop-x86.zip
+          if ($LASTEXITCODE) { throw 'Build failed' }
+      - name: Test extracted package and write checksum
+        shell: pwsh
+        run: |
+          $zip = 'MiniAgent-Desktop-x86.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'portable'
+          python -m zipfile -e $zip $dir
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          Push-Location $dir
+          & .\python\python.exe -B -E -s -X utf8 tests\desktop_check.py
+          if ($LASTEXITCODE) { throw 'Offline check failed' }
+          & .\python\python.exe -B -E -s -X utf8 -m unittest discover -s tests -p 'test_desktop*.py'
+          if ($LASTEXITCODE) { throw 'Desktop tests failed' }
+          Pop-Location
+          "$((Get-FileHash $zip).Hash)  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-x86
+          path: |
+            MiniAgent-Desktop-x86.zip
+            MiniAgent-Desktop-x86.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-x86
+      - name: Create draft for an existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c MiniAgent-Desktop-x86.zip.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --generate-notes --title "MiniAgent $GITHUB_REF_NAME" \
+            MiniAgent-Desktop-x86.zip MiniAgent-Desktop-x86.zip.sha256
