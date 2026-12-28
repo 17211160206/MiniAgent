@@ -11,7 +11,8 @@
 
 from __future__ import annotations
 
-import io
+import json
+from pathlib import Path
 import os
 import re
 from typing import Dict, List, Optional
@@ -36,35 +37,92 @@ class Skill(object):
 class Skills(object):
     def __init__(self, directory: str):
         self.directory = os.path.abspath(directory) if directory else ""
+        self.home = ''
+        self.disabled = set()
+        self.errors = []
         self._skills: Dict[str, Skill] = {}
 
     def load(self) -> int:
         self._skills = {}
-        if not self.directory or not os.path.isdir(self.directory):
+        if not self.home and not os.path.isdir(self.directory):
             LOG.info("技能目录不存在: %s", self.directory)
             return 0
-        for fn in sorted(os.listdir(self.directory)):
+        self.errors = []
+        self.disabled = set()
+        if self.home and self.state.exists():
+            try:
+                self.disabled = set(json.loads(self.state.read_text("utf8")))
+            except (ValueError, OSError, TypeError):
+                self.errors.append("技能启用状态损坏，已暂停加载。请检查 " + str(self.state))
+                return 0
+        for root in (self.directory, str(self.user_dir) if self.home else ""):
+            if os.path.isdir(root):
+                self._scan(root)
+        return len(self._skills)
+
+    @property
+    def state(self):
+        return Path(self.home) / "disabled-skills.json"
+
+    @property
+    def user_dir(self):
+        return Path(self.home) / "user-skills"
+
+    def _scan(self, root):
+        for fn in sorted(os.listdir(root)):
+            entry = Path(root) / fn
+            if entry.is_dir():
+                entry = entry / "SKILL.md"
+                if not entry.is_file():
+                    continue
+            fn = entry.name
             if not fn.lower().endswith((".md", ".markdown")):
                 continue
-            path = os.path.join(self.directory, fn)
+            path = str(entry)
             try:
                 skill = parse_skill(read_text(path), path)
+                if skill.name in self._skills:
+                    raise ValueError("技能重名 " + skill.name)
                 self._skills[skill.name] = skill
             except Exception as exc:
+                self.errors.append("%s · %s" % (path, exc))
                 LOG.warning("技能 %s 解析失败: %s", fn, exc)
         LOG.info("已加载 %d 个技能", len(self._skills))
         return len(self._skills)
 
+    def instructions(self, name):
+        skill = self.get(name)
+        if not skill:
+            return ""
+        return "# 技能: %s\n资源目录: %s（用 skill_reference 按包内相对路径读取文本资料）\n%s" % (
+            name, os.path.dirname(skill.path), skill.body)
+
+    def toggle(self, name):
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        updated = self.disabled ^ {name}
+        tmp = self.state.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(updated)), "utf8")
+        os.replace(str(tmp), str(self.state))
+        self.disabled = updated
+
+    def install(self, source):
+        from .skill_import import install
+        name = install(self, Path(source))
+        self.load()
+        if name in self.disabled:
+            self.toggle(name)
+        return name
+
     def names(self) -> List[str]:
-        return sorted(self._skills.keys())
+        return sorted(set(self._skills) - self.disabled)
 
     def get(self, name: str) -> Optional[Skill]:
-        return self._skills.get(name)
+        return None if name in self.disabled else self._skills.get(name)
 
     def catalog(self) -> str:
         if not self._skills:
             return ""
-        return "\n".join("- %s: %s" % (n, s.description) for n, s in sorted(self._skills.items()))
+        return "\n".join("- %s: %s" % (n, s.description) for n, s in sorted(self._skills.items()) if n not in self.disabled)
 
     def register_tool(self, registry, agent=None) -> None:
         """注册 use_skill 工具：模型按需加载技能正文。"""
@@ -78,12 +136,31 @@ class Skills(object):
             s = skills.get(name)
             if not s:
                 return "没有这个技能: %s。可用: %s" % (name, ", ".join(skills.names()) or "（空）")
-            return "# 技能: %s\n\n%s" % (s.name, s.body)
+            return skills.instructions(name)
 
         registry.register_func(use_skill, source="skill")
 
+        @tool(description="读取已启用技能包的文本参考资料，例如 references/rules.md")
+        def skill_reference(name: str, path: str) -> str:
+            """读取技能目录里的参考文件。
+            :param name: 技能名称
+            :param path: 包内相对路径
+            """
+            skill = skills.get(name)
+            if not skill or Path(skill.path).name.lower() != "skill.md":
+                return "没有可用的技能包"
+            base = Path(skill.path).resolve().parent
+            file = (base / path).resolve()
+            if base not in file.parents or file.suffix.lower() not in (".md", ".txt", ".csv", ".json"):
+                return "仅支持包内文本资料"
+            with file.open(encoding="utf-8-sig") as stream:
+                return stream.read(24000)
+
+        registry.register_func(skill_reference, source="skill")
+
 
 def parse_skill(text: str, path: str = "") -> Skill:
+    text = text.lstrip("\ufeff").replace("\r\n", "\n")
     name = os.path.splitext(os.path.basename(path))[0] if path else "skill"
     description = ""
     body = text or ""
@@ -91,13 +168,26 @@ def parse_skill(text: str, path: str = "") -> Skill:
     if m:
         meta_raw, body = m.group(1), m.group(2)
         meta: Dict[str, str] = {}
+        key = ""
         for line in meta_raw.splitlines():
+            if line.startswith(" ") and key == "description":
+                meta[key] += " " + line.strip()
+                continue
             if ":" in line:
+                if line.startswith(" "):
+                    continue
                 k, v = line.split(":", 1)
-                meta[k.strip().lower()] = v.strip()
+                key = k.strip().lower()
+                meta[key] = v.strip().strip(chr(34) + chr(39))
+                if meta[key] in (">", "|", ">-", "|-"):
+                    meta[key] = ""
         name = meta.get("name") or name
-        description = meta.get("description", "")
+        description = meta.get("description", "").strip()
+    if os.path.basename(path).lower() == "skill.md" and (not m or not meta.get("name") or not description.strip()):
+        raise ValueError("SKILL.md 需要 name 和 description")
     body = body.strip()
+    if not body:
+        raise ValueError("技能正文不能为空")
     if not description:
         first = body.splitlines()[0] if body else ""
         description = first[:120]

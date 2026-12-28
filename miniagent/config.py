@@ -15,10 +15,12 @@ DEFAULT_HOME = os.path.join(os.path.expanduser("~"), ".miniagent")
 DEFAULTS: Dict[str, Any] = {
     # ── 模型 ──
     "provider": "openai_compat",   # openai_compat | ollama | mock
-    "model": "deepseek-chat",
+    "model": "deepseek-flash",
     "api_base": "https://api.deepseek.com/v1",
     "api_key": "",
     "temperature": 0.3,
+    # DeepSeek 思考强度："" 用服务端默认（high）| low | high | max | none 关闭思考
+    "reasoning_effort": "",
     "max_tokens": 4096,
     "timeout": 120,
     "stream": True,
@@ -31,6 +33,8 @@ DEFAULTS: Dict[str, Any] = {
                      "用中文回答；先给结论再展开；不确定就说不确定，不编造。"
                      "能调用工具时优先调用工具拿到事实，再回答。",
     "mode": "standard",           # minimal / standard / code / creator
+    # 桌面端权限确认模式：ask=每次询问 / auto=必要时询问 / never=完全自动
+    "permission_mode": "ask",
     "max_steps": 24,               # 单轮最多工具调用轮次（运行时会被模式覆盖）
     "max_tool_output": 8000,
     "workspace": ".",
@@ -63,6 +67,7 @@ class Config(object):
         self._data = copy.deepcopy(DEFAULTS)
         if data:
             self._merge(self._data, data)
+        self.session_workspace = ""
         self.path = path
         self.apply_env()
 
@@ -74,6 +79,9 @@ class Config(object):
                 self._data[cfg_key] = val
 
     def get(self, key: str, default: Any = None) -> Any:
+        # 桌面会话的目录只在当前进程生效，保存模型设置时不写入全局配置。
+        if key == "workspace" and self.session_workspace:
+            return self.session_workspace
         cur: Any = self._data
         for part in str(key).split("."):
             if isinstance(cur, dict) and part in cur:

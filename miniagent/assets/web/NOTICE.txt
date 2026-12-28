@@ -1,0 +1,11 @@
+此目录是浏览器预览（Mermaid 图表 / KaTeX 数学公式）用的离线前端资源：
+
+mermaid.min.js
+  来源：Mermaid（https://github.com/mermaid-js/mermaid） v11 dist 压缩版
+  许可：MIT License
+
+katex/katex.min.css、katex/katex.min.js、katex/contrib/auto-render.min.js、katex/fonts/*.woff2
+  来源：KaTeX（https://github.com/KaTeX/KaTeX） v0.16.22 dist
+  许可：MIT License
+
+这些文件只用于本机临时 HTML 预览，不会被执行工具或上传到任何服务器。

@@ -56,7 +56,13 @@ def main():
         state = ob.check_setup(cfg)
         check("默认状态为未配置", state["configured"] is False)
         check("状态不回显 API Key", "api_key" not in state)
-        check("提供三个模型来源", len(state["presets"]) == 3)
+        check("只提供云端模型来源", [p["id"] for p in state["presets"]] == ["cloud"])
+        cloud = state["presets"][0]["config"]
+        check("默认填写 DeepSeek 配置",
+              cloud["model"] == "deepseek-flash"
+              and cloud["api_base"] == "https://api.deepseek.com/v1"
+              and cloud["provider"] == "openai_compat")
+        check("全局默认模型是 deepseek-flash", Config({}).get("model") == "deepseek-flash")
         check("示例任务不少于 4 个", len(state["examples"]) >= 4)
 
         cfg.set("api_key", "在这里填你的 Key")
@@ -64,15 +70,7 @@ def main():
         cfg.set("api_key", "")
 
         r = ob.apply_setup(cfg, {"preset": "demo"})
-        check("演示模式一键保存成功", r["ok"] is True)
-        check("演示模式保存后已就绪", ob.check_setup(cfg)["configured"] is True)
-        path = os.path.join(tmp, "config.json")
-        check("配置写到用户目录", os.path.isfile(path))
-        with open(path, "r", encoding="utf-8") as f:
-            saved = json.load(f)
-        check("演示模式 provider 为 mock", saved.get("provider") == "mock")
-        check("演示模式不残留 Key", not saved.get("api_key"))
-        check("向导完成标记已写入", saved.get("onboarding", {}).get("done") is True)
+        check("演示预设已移除", r["ok"] is False)
 
         r2 = ob.apply_setup(cfg, {"preset": "cloud"})
         check("云端不填 Key 会被拒绝", r2["ok"] is False)
@@ -80,6 +78,13 @@ def main():
 
         r3 = ob.apply_setup(cfg, {"preset": "cloud", "api_key": "sk-test-123"})
         check("云端填 Key 保存成功", r3["ok"] is True)
+        path = os.path.join(tmp, "config.json")
+        check("配置写到用户目录", os.path.isfile(path))
+        with open(path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        check("云端 provider 为 openai_compat", saved.get("provider") == "openai_compat")
+        check("保存默认模型 deepseek-flash", saved.get("model") == "deepseek-flash")
+        check("向导完成标记已写入", saved.get("onboarding", {}).get("done") is True)
         s3 = ob.check_setup(cfg)
         check("云端配置后已就绪", s3["configured"] is True)
         check("只回显是否设置过 Key", s3["api_key_set"] is True)

@@ -23,30 +23,12 @@ from .config import DEFAULT_HOME
 # ── 模型来源预设：只给三个选项，避免新手一上来被一堆名词淹没 ──────────
 PRESETS: List[Dict[str, Any]] = [
     {
-        "id": "demo",
-        "title": "先试试看",
-        "subtitle": "不联网、不花钱，先熟悉界面",
-        "note": "回答是模拟的，用来熟悉操作。想真正干活，请选下面两项。",
-        "need_key": False,
-        "config": {"provider": "mock", "model": "演示模式",
-                   "api_base": "", "api_key": ""},
-    },
-    {
-        "id": "local",
-        "title": "本地免费模型",
-        "subtitle": "文件不出电脑，断网也能用",
-        "note": "需要先在本机装好并启动 Ollama。第一次使用会自动下载模型。",
-        "need_key": False,
-        "config": {"provider": "ollama", "model": "qwen2.5:7b",
-                   "api_base": "http://127.0.0.1:11434", "api_key": ""},
-    },
-    {
         "id": "cloud",
-        "title": "云端模型（效果最好）",
+        "title": "云端模型 · DeepSeek",
         "subtitle": "填一个 API Key 就能用",
-        "note": "以 DeepSeek 为例，也支持其他兼容 OpenAI 接口的服务。",
+        "note": "使用 DeepSeek 官方接口（api.deepseek.com），默认模型 deepseek-flash。",
         "need_key": True,
-        "config": {"provider": "openai_compat", "model": "deepseek-chat",
+        "config": {"provider": "openai_compat", "model": "deepseek-flash",
                    "api_base": "https://api.deepseek.com/v1", "api_key": ""},
     },
 ]
@@ -71,6 +53,7 @@ EXAMPLES: List[Dict[str, str]] = [
 # 值：(动作名, 模板)。模板里的 {x} 会替换成从参数里挑出的关键信息。
 TOOL_FRIENDLY: Dict[str, Tuple[str, str]] = {
     "read_file":     ("读取文件", "正在读取文件 {x}"),
+    "create_document": ("新建文档", "正在新建文档 {x}"),
     "write_file":    ("写入文件", "正在写入文件 {x}"),
     "list_dir":      ("查看文件夹", "正在查看文件夹 {x}"),
     "search_files":  ("查找文件", "正在查找文件 {x}"),
@@ -282,7 +265,7 @@ def apply_setup(cfg: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
 
     provider = str(cfg.get("provider", "") or "")
     if provider == "openai_compat" and _blank_or_placeholder(cfg.get("api_key")):
-        return {"ok": False, "message": "云端模型需要填 API Key；没有的话可以选「本地免费模型」或「先试试看」"}
+        return {"ok": False, "message": "需要填 DeepSeek API Key，才能使用云端模型。"}
 
     cfg.set("onboarding.done", True)
     cfg.set("onboarding.preset", preset or "custom")

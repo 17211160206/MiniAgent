@@ -56,7 +56,7 @@ def main():
         setup_state = json.loads(urllib.request.urlopen(base + "/api/setup", timeout=8).read().decode("utf-8"))
         print("setup state:", setup_state.get("configured"), len(setup_state.get("presets", [])),
               len(setup_state.get("examples", [])))
-        ok = ok and (len(setup_state.get("presets", [])) == 3)
+        ok = ok and (len(setup_state.get("presets", [])) == 1)
         ok = ok and (len(setup_state.get("examples", [])) >= 4)
 
         resp = urllib.request.urlopen(base + "/api/chat?q=" +

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import time
 import uuid
@@ -41,12 +42,24 @@ def init_db() -> bool:
             "CREATE TABLE IF NOT EXISTS messages ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
             "role TEXT NOT NULL, content TEXT NOT NULL, ts REAL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS summaries (session_id TEXT PRIMARY KEY, boundary INTEGER, body TEXT)")
+        conn.execute("CREATE TRIGGER IF NOT EXISTS clear_summary AFTER DELETE ON messages "
+                     "WHEN OLD.id=(SELECT boundary FROM summaries WHERE session_id=OLD.session_id) "
+                     "BEGIN DELETE FROM summaries WHERE session_id=OLD.session_id; END")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_sid ON messages(session_id, id)")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS trajectory ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
             "kind TEXT NOT NULL, detail TEXT NOT NULL, ts REAL)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_traj_sid ON trajectory(session_id, id)")
+        # 老版本会话继续使用配置里的工作目录。
+        if "workspace" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}:
+            conn.execute("ALTER TABLE sessions ADD COLUMN workspace TEXT DEFAULT ''")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS workspaces ("
+            "path TEXT PRIMARY KEY, name TEXT DEFAULT '', pinned INTEGER DEFAULT 0, "
+            "collapsed INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, "
+            "position INTEGER DEFAULT 0, created_at REAL, updated_at REAL)")
         conn.commit()
         conn.close()
         return True
@@ -54,29 +67,204 @@ def init_db() -> bool:
         return False
 
 
-def list_sessions(limit: int = 60) -> List[Dict[str, Any]]:
+def list_sessions(limit: int = 60, query: str = "") -> List[Dict[str, Any]]:
     try:
         conn = _connect()
         cur = conn.cursor()
-        cur.execute("SELECT id, title, model, updated_at FROM sessions "
-                    "ORDER BY updated_at DESC LIMIT ?", (int(limit),))
+        cur.execute("SELECT id, title, model, updated_at, workspace FROM sessions "
+                    "WHERE instr(lower(title), lower(?)) > 0 OR ? = '' "
+                    "ORDER BY updated_at DESC LIMIT ?", (query, query, int(limit)))
         rows = cur.fetchall()
         conn.close()
-        return [{"id": r[0], "title": r[1] or "新的对话",
-                 "model": r[2] or "", "updated_at": r[3] or 0} for r in rows]
+        return [{"id": r[0], "title": r[1] or "新的对话", "model": r[2] or "",
+                 "updated_at": r[3] or 0, "workspace": r[4] or ""} for r in rows]
     except Exception:
         return []
 
 
-def create_session(title: str = "新的对话", model: str = "") -> Optional[str]:
+def normalize_workspace(path: Any) -> str:
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(text)))
+    except Exception:
+        return text.rstrip("\\/") or text
+
+
+def workspace_key(path: Any) -> str:
+    """同一文件夹在 Windows 上大小写不同也归成同一个项目键。"""
+    return os.path.normcase(normalize_workspace(path))
+
+
+def _find_ws_row(conn: Any, path: str) -> Optional[str]:
+    key = workspace_key(path)
+    for row in conn.execute("SELECT path FROM workspaces").fetchall():
+        if workspace_key(row[0]) == key:
+            return row[0]
+    return None
+
+
+def ensure_workspace(path: Any, name: Optional[str] = None,
+                     unhide: bool = True, expand: bool = False) -> bool:
+    full = normalize_workspace(path)
+    if not full:
+        return False
+    try:
+        conn = _connect()
+        now = time.time()
+        existing = _find_ws_row(conn, full)
+        if existing is None:
+            pos = conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM workspaces").fetchone()[0]
+            conn.execute(
+                "INSERT INTO workspaces (path, name, pinned, collapsed, hidden, "
+                "position, created_at, updated_at) VALUES (?, ?, 0, 0, 0, ?, ?, ?)",
+                (full, name or "", pos, now, now))
+        else:
+            sets, vals = [], []
+            if name is not None:
+                sets.append("name=?")
+                vals.append(str(name).strip()[:60])
+            if unhide:
+                sets.append("hidden=0")
+            if expand:
+                sets.append("collapsed=0")
+            if sets:
+                vals.append(existing)
+                conn.execute("UPDATE workspaces SET %s WHERE path=?" % ", ".join(sets), vals)
+        conn.commit()
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+def list_workspaces() -> List[Dict[str, Any]]:
+    try:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT path, name, pinned, collapsed, hidden, position, updated_at "
+            "FROM workspaces ORDER BY pinned DESC, position ASC, updated_at DESC").fetchall()
+        conn.close()
+        return [{"path": r[0], "key": workspace_key(r[0]), "name": r[1] or "",
+                 "pinned": bool(r[2]), "collapsed": bool(r[3]), "hidden": bool(r[4]),
+                 "position": r[5] or 0, "updated_at": r[6] or 0} for r in rows]
+    except Exception:
+        return []
+
+
+def backfill_workspaces(default_workspace: str = "") -> None:
+    """把历史会话里出现过的目录登记为项目，方便直接按项目分组管理。"""
+    try:
+        conn = _connect()
+        paths = [r[0] for r in conn.execute(
+            "SELECT DISTINCT workspace FROM sessions WHERE workspace IS NOT NULL AND workspace != ''"
+        ).fetchall()]
+        if default_workspace:
+            paths.append(default_workspace)
+        now = time.time()
+        pos = conn.execute("SELECT COALESCE(MAX(position), 0) FROM workspaces").fetchone()[0]
+        for p in paths:
+            full = normalize_workspace(p)
+            if not full or _find_ws_row(conn, full) is not None:
+                continue
+            pos += 1
+            conn.execute(
+                "INSERT OR IGNORE INTO workspaces (path, name, pinned, collapsed, hidden, "
+                "position, created_at, updated_at) VALUES (?, '', 0, 0, 0, ?, ?, ?)",
+                (full, pos, now, now))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def _set_ws_field(path: Any, field: str, value: Any) -> None:
+    if field not in ("name", "pinned", "collapsed", "hidden"):
+        return
+    if not ensure_workspace(path, unhide=False):
+        return
+    try:
+        conn = _connect()
+        stored = _find_ws_row(conn, normalize_workspace(path))
+        if stored is not None:
+            conn.execute("UPDATE workspaces SET %s=? WHERE path=?" % field, (value, stored))
+            conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def rename_workspace(path: Any, name: str) -> None:
+    _set_ws_field(path, "name", str(name or "").strip()[:60])
+
+
+def set_workspace_pinned(path: Any, pinned: bool) -> None:
+    _set_ws_field(path, "pinned", 1 if pinned else 0)
+
+
+def set_workspace_collapsed(path: Any, collapsed: bool) -> None:
+    _set_ws_field(path, "collapsed", 1 if collapsed else 0)
+
+
+def hide_workspace(path: Any) -> None:
+    _set_ws_field(path, "hidden", 1)
+
+
+def remove_workspace(path: Any) -> None:
+    try:
+        conn = _connect()
+        stored = _find_ws_row(conn, normalize_workspace(path))
+        if stored is not None:
+            conn.execute("DELETE FROM workspaces WHERE path=?", (stored,))
+            conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def delete_sessions_in_workspace(path: Any, default_workspace: str = "") -> List[str]:
+    """删除显式属于某项目的会话；只有目标恰好是默认目录时才顺带清 workspace='' 的老会话。"""
+    target_key = workspace_key(path)
+    default_key = workspace_key(default_workspace) if default_workspace else ""
+    doomed = []
+    try:
+        conn = _connect()
+        for sid, ws in conn.execute("SELECT id, workspace FROM sessions").fetchall():
+            raw = (ws or "").strip()
+            if not raw and target_key != default_key:
+                continue
+            eff_key = workspace_key(raw) if raw else default_key
+            if eff_key and eff_key == target_key:
+                doomed.append(sid)
+        conn.close()
+    except Exception:
+        return []
+    for sid in doomed:
+        delete_session(sid)
+    return doomed
+
+
+def session_workspace(sid: str) -> str:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT workspace FROM sessions WHERE id=?", (sid,)).fetchone()
+        return row[0] if row and row[0] else ""
+    finally:
+        conn.close()
+
+
+def create_session(title: str = "新的对话", model: str = "", workspace: str = "") -> Optional[str]:
     sid = str(uuid.uuid4())
     now = time.time()
     try:
         conn = _connect()
-        conn.execute("INSERT INTO sessions (id, title, model, created_at, updated_at) "
-                     "VALUES (?, ?, ?, ?, ?)", (sid, title or "新的对话", model or "", now, now))
+        conn.execute("INSERT INTO sessions (id, title, model, created_at, updated_at, workspace) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", (sid, title or "新的对话", model or "", now, now, workspace))
         conn.commit()
         conn.close()
+        if workspace:
+            ensure_workspace(workspace, unhide=True, expand=False)
         return sid
     except Exception:
         return None
@@ -112,6 +300,11 @@ def delete_session(sid: str) -> None:
         conn.close()
     except Exception:
         pass
+    try:
+        shutil.rmtree(os.path.join(os.path.dirname(db_path()), "sessions", str(sid)),
+                      ignore_errors=True)
+    except Exception:
+        pass
 
 
 def add_message(sid: str, role: str, content: str) -> None:
@@ -124,6 +317,17 @@ def add_message(sid: str, role: str, content: str) -> None:
         conn.close()
     except Exception:
         pass
+
+
+def recent_messages(sid: str, limit: int, offset: int = 0) -> List[Dict[str, str]]:
+    """从最新一条往前取，返回时恢复成阅读顺序。"""
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT role, content FROM messages WHERE session_id=? "
+                            "ORDER BY id DESC LIMIT ? OFFSET ?", (sid, limit, offset)).fetchall()
+        return [{"role": role, "content": content} for role, content in reversed(rows)]
+    finally:
+        conn.close()
 
 
 def list_messages(sid: str) -> List[Dict[str, str]]:
@@ -187,3 +391,29 @@ def clear_trace(sid: str) -> None:
 
 if __name__ == "__main__":
     print("db:", db_path(), "init:", init_db())
+
+
+def active_context(sid, limit):
+    conn = _connect()
+    try:
+        boundary, summary = conn.execute(
+            "SELECT boundary, body FROM summaries WHERE session_id=?", (sid,)).fetchone() or (0, "")
+        rows = conn.execute("SELECT id, role, content FROM messages WHERE session_id=? AND id>? "
+                            "ORDER BY id DESC LIMIT ?", (sid, boundary, limit or -1)).fetchall()
+        return summary, list(reversed(rows))
+    finally:
+        conn.close()
+
+
+def save_summary(sid, boundary, body):
+    conn = _connect()
+    try:
+        with conn:
+            if not body:
+                conn.execute("DELETE FROM summaries WHERE session_id=?", (sid,))
+            elif conn.execute("SELECT 1 FROM messages WHERE session_id=? AND id=?", (sid, boundary)).fetchone():
+                conn.execute("INSERT OR REPLACE INTO summaries VALUES (?,?,?)", (sid, boundary, body))
+            else:
+                raise ValueError("会话已更改，请重新压缩")
+    finally:
+        conn.close()

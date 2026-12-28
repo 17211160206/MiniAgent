@@ -148,9 +148,9 @@ class Runtime(object):
         if cfg.get("enable_builtin_tools", True):
             self.builtin_tools = register_builtins(self.registry, self.ctx)
 
-        loaded = self.skills.load()
-        if loaded:
-            self.skills.register_tool(self.registry, self.agent)
+        self.skills.home = self.home
+        self.skills.load()
+        self.skills.register_tool(self.registry, self.agent)
 
         self.plugins = PluginManager(_pick_dir(str(cfg.get("plugins_dir", "plugins")), "plugins"),
                                      self.registry, self.ctx)

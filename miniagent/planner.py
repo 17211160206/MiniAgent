@@ -19,6 +19,29 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .kernel import Task
 
+REPORT_PROMPT = "请逐一读取我选择的文件，汇总要点并注明出处，新建汇总报告.docx。"
+
+
+def _report_template(goal: str):
+    """未编辑的桌面快捷任务在本地组装，确保选中的每份文件都在计划里。"""
+    instructions, files = [], []
+    for line in goal.splitlines():
+        if line.startswith("引用文件："):
+            names = json.loads(line.split("：", 1)[1])
+            if not isinstance(names, list) or not all(isinstance(v, str) and v for v in names):
+                raise ValueError("请重新选择引用文件。")
+            files.extend(names)
+        elif line.strip():
+            instructions.append(line.strip())
+    if instructions != [REPORT_PROMPT]:
+        return None
+    if not 1 <= len(files) <= 7:
+        raise ValueError("一次可汇总 1 到 7 份文件，请重新选择。")
+    steps = [{"action": "read_file", "args": {"path": path}} for path in files]
+    steps.append({"action": "create_document", "args": {"path": "汇总报告.docx"}})
+    return {"steps": steps}
+
+
 SYSTEM_PROMPT = (
     "你是 AI Agent 的任务规划器。把用户请求拆成可执行的原子步骤。\n"
     "只输出 JSON，不要任何解释文字。格式：\n"
@@ -76,12 +99,12 @@ class Planner(object):
         return self._to_task(user_input, data)
 
     # ── LLM 规划 ───────────────────────────────────────────────
-    def _plan_with_llm(self, user_input: str, max_steps: int) -> Optional[Dict[str, Any]]:
+    def _plan_with_llm(self, user_input: str, max_steps: int, instructions: str = "") -> Optional[Dict[str, Any]]:
         tools = ""
         if self.tool_names:
             tools = "可用工具：\n" + "\n".join("- %s" % t for t in self.tool_names) + "\n\n"
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT + "\n" + tools},
+            {"role": "system", "content": SYSTEM_PROMPT + "\n" + tools + "\n" + instructions},
             {"role": "user", "content": user_input},
         ]
         resp = self.llm.chat(messages)
@@ -98,6 +121,41 @@ class Planner(object):
                 return None
         data["steps"] = data["steps"][:max_steps]
         return data
+
+    def checked_steps(self, goal: str, registry: Any, context: str = "") -> List[Dict[str, Any]]:
+        """审批前检查整份计划。不能把模型失败时猜出的命令交给执行器。"""
+        data = _report_template(goal) or self._plan_with_llm(goal, 9, (
+            "处理已有文件并输出文档时，先逐个 read_file，再 create_document。"
+            "此时只提供目标 path，不要预填正文，正文将在读取后生成。"
+            "若只需阅读并回答，不创建文件。不要用命令代替文档工具。" + "\n" + context))
+        if not data or len(data["steps"]) > 8:
+            raise ValueError("没有得到 1 到 8 步的有效计划，请缩小任务范围。")
+        sources = []
+        for step in data["steps"]:
+            # 依赖关系只由本机确定，不接受模型自行指定的数据来源。
+            step.pop("sources", None)
+            name = step.get("action")
+            args = step.setdefault("args", {})
+            tool = registry.get(name) if isinstance(name, str) else None
+            if tool is None or not isinstance(args, dict):
+                raise ValueError("计划中出现未知工具或无效参数。")
+            if name == "read_file" and tool.source == "builtin":
+                if not isinstance(args.get("path"), str) or not args["path"].strip():
+                    raise ValueError("请提供有效的源文件路径。")
+                sources.append(args["path"])
+                args.setdefault("limit", 0)
+            if name == "create_document" and tool.source == "builtin" and sources:
+                path = args.get("path")
+                if not isinstance(path, str) or not path.lower().endswith((".docx", ".xlsx")):
+                    raise ValueError("生成文档需要明确的 .docx 或 .xlsx 文件名。")
+                args["content"] = "读取获批文件后生成，保存前展示全文"
+                step["sources"] = list(sources)
+            schema = tool.parameters
+            missing = set(schema.get("required", [])) - set(args)
+            extra = set(args) - set(schema.get("properties", {}))
+            if missing or extra:
+                raise ValueError("工具 %s 的参数不匹配，请重新规划。" % name)
+        return data["steps"]
 
     # ── 规则兜底 ───────────────────────────────────────────────
     def _plan_fallback(self, user_input: str, max_steps: int) -> Dict[str, Any]:
