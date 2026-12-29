@@ -1,87 +1,161 @@
 # -*- coding: utf-8 -*-
-"""用纯标准库生成一个 32x32 的 MiniAgent.ico（无第三方依赖）。
+"""生成 MiniAgent 品牌图标（纯标准库，无第三方依赖）。
 
-图标含义：青色圆角方块 + 白色「智能体脸」+ 两只眼睛。
-输出：assets/miniagent.ico
+设计：极光青对角渐变圆角方块 + 一大一小白色四角星芒（AI 灵感与对话）。
+输出：packaging/assets/miniagent.ico（多尺寸 PNG 内嵌），以及仓库根 assets 同步副本。
 """
+import math
 import os
 import struct
+import zlib
 
-W = H = 32
-R = 8  # 圆角半径
-
-
-def in_rounded(x, y, w, h, r):
-    if x < r and y < r:
-        return (r - x) ** 2 + (r - y) ** 2 <= r * r
-    if x >= w - r and y < r:
-        return (x - (w - r)) ** 2 + (r - y) ** 2 <= r * r
-    if x < r and y >= h - r:
-        return (r - x) ** 2 + (y - (h - r)) ** 2 <= r * r
-    if x >= w - r and y >= h - r:
-        return (x - (w - r)) ** 2 + (y - (h - r)) ** 2 <= r * r
-    return True
+TOP_COLOR = (45, 212, 191)     # #2DD4BF
+BOTTOM_COLOR = (13, 148, 136)  # #0D9488
+WHITE = (255, 255, 255)
+SIZES = (16, 24, 32, 48, 64, 128, 256)
+SS = 4  # 超采样倍数
 
 
-def build_pixels():
-    """返回 BGRA 像素行（自底向上），每个像素 (b,g,r,a)。"""
-    # 青色背景
-    bg = (0x2B, 0xB6, 0xA8)  # (r,g,b)
-    bg_dark = (0x1F, 0x8F, 0x84)
-    face = (0xFF, 0xFF, 0xFF)
-    eye = (0x22, 0x33, 0x33)
-    rows = []
-    for y in range(H):
-        row = []
-        for x in range(W):
-            if not in_rounded(x, y, W, H, R):
-                row.append((0, 0, 0, 0))
+def _lerp(a, b, t):
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def _star_polygon(cx, cy, outer, inner):
+    pts = []
+    for i in range(8):
+        angle = -math.pi / 2.0 + i * math.pi / 4.0
+        r = outer if i % 2 == 0 else inner
+        pts.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    return pts
+
+
+def _point_in_poly(x, y, pts):
+    inside = False
+    n = len(pts)
+    j = n - 1
+    for i in range(n):
+        xi, yi = pts[i]
+        xj, yj = pts[j]
+        if (yi > y) != (yj > y):
+            if x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+                inside = not inside
+        j = i
+    return inside
+
+
+def _dist_to_segment(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    if dx == 0 and dy == 0:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _poly_aa(px, py, pts):
+    """点在多边形内为 1，边缘按距离做约 1 像素宽的平滑过渡。"""
+    dmin = min(_dist_to_segment(px, py, pts[i][0], pts[i][1],
+                                pts[(i + 1) % len(pts)][0], pts[(i + 1) % len(pts)][1])
+               for i in range(len(pts)))
+    edge = 0.55
+    if _point_in_poly(px, py, pts):
+        return min(1.0, max(0.0, (dmin + edge) / (2.0 * edge)))
+    return min(1.0, max(0.0, (edge - dmin) / (2.0 * edge)))
+
+
+def _rounded_cover(px, py, size, radius):
+    r = radius
+    cx = min(max(px, r), size - r)
+    cy = min(max(py, r), size - r)
+    d = math.hypot(px - cx, py - cy)
+    return min(1.0, max(0.0, (radius + 0.5 - d))) if (px < r or px > size - r) and (py < r or py > size - r) else 1.0
+
+
+def render_rgba(size):
+    big = size * SS
+    radius = big * 0.225
+    main_star = _star_polygon(big * 0.44, big * 0.555, big * 0.285, big * 0.068)
+    sub_star = _star_polygon(big * 0.755, big * 0.235, big * 0.108, big * 0.026)
+    raw = bytearray(big * big * 4)
+    idx = 0
+    for y in range(big):
+        for x in range(big):
+            cov = _rounded_cover(x + 0.5, y + 0.5, big, radius)
+            if cov <= 0:
+                idx += 4
                 continue
-            # 背景：底部略深，做一点竖向渐变
-            t = y / float(H)
-            r = int(bg[0] + (bg_dark[0] - bg[0]) * t)
-            g = int(bg[1] + (bg_dark[1] - bg[1]) * t)
-            b = int(bg[2] + (bg_dark[2] - bg[2]) * t)
-            # 白色脸：中心圆
-            cx, cy, fr = 16, 15, 9
-            if (x - cx) ** 2 + (y - cy) ** 2 <= fr * fr:
-                r, g, b = face
-                # 眼睛：左右两点
-                for ex in (cx - 4, cx + 4):
-                    if (x - ex) ** 2 + (y - (cy - 1)) ** 2 <= 2 * 2:
-                        r, g, b = eye
-            row.append((b, g, r, 255))
-        rows.append(row)
-    # ICO 像素是自底向上存储
-    rows.reverse()
-    return rows
+            t = (x + y) / (2.0 * big)
+            color = _lerp(TOP_COLOR, BOTTOM_COLOR, t)
+            alpha = 0.0
+            if big * 0.15 <= x <= big * 0.735 and big * 0.265 <= y <= big * 0.845:
+                alpha = _poly_aa(x + 0.5, y + 0.5, main_star)
+            if big * 0.64 <= x <= big * 0.87 and big * 0.12 <= y <= big * 0.35:
+                alpha = max(alpha, _poly_aa(x + 0.5, y + 0.5, sub_star))
+            r = int(round(color[0] + (WHITE[0] - color[0]) * alpha))
+            g = int(round(color[1] + (WHITE[1] - color[1]) * alpha))
+            b = int(round(color[2] + (WHITE[2] - color[2]) * alpha))
+            a = int(round(cov * 255))
+            raw[idx:idx + 4] = bytes((r, g, b, a))
+            idx += 4
+
+    out = bytearray(size * size * 4)
+    for y in range(size):
+        for x in range(size):
+            acc = [0, 0, 0, 0]
+            for sy in range(SS):
+                base = ((y * SS + sy) * big + x * SS) * 4
+                for sx in range(SS):
+                    p = base + sx * 4
+                    acc[0] += raw[p]
+                    acc[1] += raw[p + 1]
+                    acc[2] += raw[p + 2]
+                    acc[3] += raw[p + 3]
+            o = (y * size + x) * 4
+            n = SS * SS
+            out[o:o + 4] = bytes(v // n for v in acc)
+    return bytes(out)
+
+
+def encode_png(rgba, size):
+    raw = bytearray()
+    stride = size * 4
+    for y in range(size):
+        raw.append(0)
+        raw.extend(rgba[y * stride:(y + 1) * stride])
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
+
+
+def build_ico(sizes=SIZES):
+    images = [(size, encode_png(render_rgba(size), size)) for size in sizes]
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    entries = []
+    blobs = []
+    for size, png in images:
+        b = 0 if size >= 256 else size
+        entries.append(struct.pack("<BBBBHHII", b, b, 0, 0, 1, 32, len(png), offset))
+        blobs.append(png)
+        offset += len(png)
+    return header + b"".join(entries) + b"".join(blobs)
 
 
 def write_ico(path):
-    rows = build_pixels()
-    # 构造 BITMAPINFOHEADER + 像素数据
-    pixel_bytes = bytearray()
-    for row in rows:
-        for (b, g, r, a) in row:
-            pixel_bytes += bytes((b, g, r, a))
-    info_header = struct.pack(
-        "<IiiHHIIiiII", 40, W, H * 2, 1, 32, 0, len(pixel_bytes), 0, 0, 0, 0
-    )
-    image = info_header + bytes(pixel_bytes)
-    # ICONDIR
-    icondir = struct.pack("<HHH", 0, 1, 1)
-    # ICONDIRENTRY
-    entry = struct.pack(
-        "<BBBBHHII", W, H, 0, 0, 1, 32, len(image), 6 + 16
-    )
-    with open(path, "wb") as f:
-        f.write(icondir)
-        f.write(entry)
-        f.write(image)
-    print("已生成图标: %s (%d bytes)" % (path, os.path.getsize(path)))
+    data = build_ico()
+    with open(path, "wb") as fh:
+        fh.write(data)
+    print("已生成图标: %s (%d bytes)" % (path, len(data)))
 
 
 if __name__ == "__main__":
     here = os.path.dirname(os.path.abspath(__file__))
     out = os.path.join(here, "assets", "miniagent.ico")
     write_ico(os.path.abspath(out))
+    bundle_out = os.path.join(os.path.dirname(here), "miniagent", "assets", "miniagent.ico")
+    write_ico(os.path.abspath(bundle_out))

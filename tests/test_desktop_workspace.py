@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import desktop as d
 
@@ -22,6 +22,289 @@ class WorkspaceTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_tray_background(self):
+        from datetime import datetime
+        from miniagent import schedule as s
+        app = self.make_app()
+        app.tray = tray = Mock()
+        with patch.object(d.messagebox, "askyesnocancel", return_value=True):
+            app._close_window()
+        self.assertTrue(app.tray_hidden)
+        self.assertFalse(app.closing)
+        now = datetime.now()
+        s.create(now, s.ONCE, "提醒", "喝水", str(self.a))
+        with patch.object(d.messagebox, "showinfo") as popup:
+            app.scheduler.check(now)
+            popup.assert_not_called()
+        self.assertIn("喝水", tray.notify.call_args[0][1])
+        rec = {"event": d.threading.Event(), "allow": False}
+        app._open_confirm({"record": rec})
+        self.assertFalse(rec["event"].is_set())
+        with patch.object(d, "ConfirmDialog") as dialog, patch.object(app.root, "deiconify"):
+            app._handle(("tray", "show"))
+            dialog.assert_called_once()
+        self.assertFalse(app.tray_hidden)
+        self.assertFalse(rec["allow"])
+
+    def test_tray_fallback(self):
+        from miniagent.tray import clip
+        self.assertEqual(clip("开会😀", 3), "开会")
+        app = self.make_app()
+        with patch.object(app, "on_close") as close:
+            app._close_window()
+            close.assert_called_once()
+        app.tray = tray = Mock()
+        app.tray_hidden = True
+        tray.add.return_value = False
+        with patch.object(app.root, "deiconify") as show:
+            app._tray_action("restart")
+            show.assert_called_once()
+        tray.close.assert_called_once()
+        self.assertIsNone(app.tray)
+
+    def test_schedule_time(self):
+        from datetime import datetime, timedelta
+        from miniagent import schedule as s
+        now = datetime(2026, 12, 25, 17)
+        self.assertEqual(s.parse("每周五下午四点帮我写周报", now),
+                         (datetime(2027, 1, 1, 16), s.WEEKLY, "执行", "写周报"))
+        self.assertEqual(s.parse("明天上午9点半提醒我开会", now)[0], datetime(2026, 12, 26, 9, 30))
+        self.assertIsNone(s.parse("帮我看看明天的计划", now))
+        self.assertEqual(s.advance(now, s.DAILY, now + timedelta(days=3)), now + timedelta(days=4))
+
+    def test_schedule_reminder(self):
+        from datetime import datetime, timedelta
+        from miniagent import schedule as s
+        app = self.make_app()
+        now = datetime.now().replace(microsecond=0) + timedelta(seconds=1)
+        s.create(now, s.DAILY, "提醒", "会议", str(self.a))
+        s.create(now - timedelta(days=1), s.ONCE, "执行", "错过", str(self.a))
+        app.scheduler.open()
+        with patch.object(s.messagebox, "showinfo") as notice, patch.object(app.scheduler, "start") as run:
+            app.scheduler.check(now)
+            app.scheduler.check(now)
+            self.assertEqual(notice.call_count, 2)
+            run.assert_not_called()
+        rows = s.sql("SELECT * FROM schedules ORDER BY id")
+        self.assertFalse(s.claim(rows[1], now, "重复"))
+        self.assertEqual(rows[0]["due"], (now + timedelta(days=1)).timestamp())
+        app.scheduler.tree.selection_set(str(rows[0]["id"]))
+        app.scheduler.toggle()
+        self.assertFalse(s.sql("SELECT * FROM schedules WHERE enabled=1"))
+        self.assertFalse(d.db.list_tasks())
+
+    def test_schedule_draft_timeout(self):
+        from datetime import datetime, timedelta
+        from miniagent import schedule as s
+        app = self.make_app()
+        now = datetime.now()
+        app.tray = Mock()
+        app.tray_hidden = True
+        app.input.insert("end", "未发的草稿")
+        s.create(now, s.DAILY, "执行", "报表", str(self.a))
+        with patch.object(app.scheduler, "start") as run:
+            app.scheduler.check(now)
+            app.scheduler.check(now + timedelta(minutes=5))
+            self.assertIn("未发的草稿", app.input.get("1.0", "end"))
+            app.input.delete("1.0", "end")
+            app.scheduler.check(now + timedelta(hours=1))
+            run.assert_not_called()
+        app.tray.notify.assert_called_once()
+        row = s.sql("SELECT * FROM schedules")[0]
+        self.assertEqual(row["note"], "等待超时")
+        self.assertEqual(row["due"], (now + timedelta(days=1)).timestamp())
+
+    def test_plan_outcome_reaches_task_and_notification(self):
+        import time
+        app = self.make_app()
+        app.tray = Mock()
+        app.plan_mode.set(True)
+        read = {"action": "read_file", "args": {"path": "文件.txt", "limit": 0}}
+        write = {"action": "create_document", "args": {"path": "output.docx"}, "sources": ["文件.txt"]}
+        for steps, approved, status in ((ValueError("计划无效"), True, "失败"),
+                                        ([read], False, "已取消"), ([read, write], True, "失败")):
+            with self.subTest(status=status, steps=str(steps)), \
+                    patch("miniagent.planner.Planner.checked_steps", side_effect=[steps]), \
+                    patch.object(app, "_ask", return_value=approved), \
+                    patch.object(app.rt.agent, "_compose_document", side_effect=ValueError("正文失败")):
+                app.scheduler.running = True
+                app.send("整理资料")
+                end = time.monotonic() + 5
+                while app.busy and time.monotonic() < end:
+                    app.root.update()
+                self.assertFalse(app.busy)
+                self.assertEqual(d.db.list_tasks()[0][2], status)
+                self.assertEqual(app.tray.notify.call_args[0][0], "MiniAgent · " + status)
+
+    def test_send_failure_preserves_attachments(self):
+        import time
+        app = self.make_app()
+        image = {"name": "a.png", "path": "a.png"}
+        doc = {"name": "a.docx", "file_id": "test", "expires": time.time() + 600}
+        app.attachments = [image]
+        app.doc_attachments = [doc]
+        app.input.insert("end", "核对")
+        with patch.object(d.db, "add_message", side_effect=sqlite3.OperationalError("full")), \
+                patch.object(d.messagebox, "showerror") as error, patch.object(app, "_release_docs") as release:
+            app.send()
+            error.assert_called_once()
+            release.assert_not_called()
+        self.assertEqual(app.input.get("1.0", "end-1c"), "核对")
+        self.assertEqual(app.attachments, [image])
+        self.assertEqual(app.doc_attachments, [doc])
+
+    def test_schedule_busy_and_run(self):
+        import time
+        from datetime import datetime, timedelta
+        from miniagent import schedule as s
+        from miniagent.llm import LLMResponse, MockLLM
+        app = self.make_app()
+        sid = app.current_sid
+        now = datetime.now()
+        app.rt.agent.llm = MockLLM({}, [LLMResponse("完成")])
+        app.tray = Mock()
+        app.tray_hidden = True
+        s.create(now, s.ONCE, "执行", "生成报告", str(self.b))
+        app.input.insert("end", "草稿")
+        app.scheduler.check(now)
+        self.assertEqual(app.current_sid, sid)
+        app.input.delete("1.0", "end")
+        with patch.object(s.messagebox, "showerror", side_effect=AssertionError):
+            app.scheduler.check(now + timedelta(minutes=2))
+        self.assertTrue(app.scheduler.running)
+        self.assertNotEqual(app.current_sid, sid)
+        self.assertEqual(d.db.session_workspace(app.current_sid), str(self.b))
+        end = time.monotonic() + 5
+        while app.busy and time.monotonic() < end:
+            app.root.update()
+        self.assertFalse(app.scheduler.running)
+        self.assertIn("已完成", app.tray.notify.call_args[0][0])
+        self.assertEqual(d.db.list_tasks()[0][2], "已完成")
+
+    def test_file_changes_window(self):
+        from miniagent.llm import ToolCall
+        app = self.make_app()
+        mid = d.db.add_message(app.current_sid, "user", "改写")
+        d.db.set_task_status(mid, "已完成")
+        agent = app.rt.agent
+        agent.permission_check = lambda *args: False
+        path = self.a / "文件.txt"
+        with d.changes.tracking(mid, str(self.a), self.fail):
+            for value in ("第一次", "第二次"):
+                result = agent._run_tool(ToolCall("write_file", {"path": path.name, "content": value}))
+                self.assertIn("已写入", result)
+        self.assertIn("+第二次", d.changes.preview(mid, str(path)))
+        app.open_tasks()
+        app.task_tree.selection_set(str(mid))
+        win = app._open_changes()
+        win.update_idletasks()
+        self.assertTrue(win.winfo_exists())
+        d.changes.undo(mid, [str(path)])
+        self.assertEqual(path.read_bytes(), "一".encode())
+        self.assertFalse(d.changes.records(mid))
+
+    def test_command_snapshot(self):
+        from miniagent import changes as c
+        from miniagent.office import create_office
+        from types import SimpleNamespace
+        original = self.a / "报表.xlsx"
+        create_office(str(original), "甲\t乙")
+        data = original.read_bytes()
+        new = self.a / "新增.docx"
+        text = self.a / "文件.txt"
+        with c.tracking(1, str(self.a), self.fail):
+            with c.capture(SimpleNamespace(source="builtin", name="run_command"), {}):
+                original.unlink()
+                create_office(str(new), "新内容")
+                text.write_bytes(b"changed")
+        rows = c.records(1)
+        self.assertEqual({r["kind"] for r in rows}, {"新增", "删除", "修改"})
+        self.assertTrue(all(r["indirect"] for r in rows))
+        paths = [str(new), str(original), str(text)]
+        text.write_bytes(b"manual")
+        with self.assertRaises(ValueError):
+            c.undo(1, paths)
+        self.assertTrue(new.exists())
+        self.assertFalse(original.exists())
+        c.undo(1, paths[:2])
+        self.assertEqual(original.read_bytes(), data)
+        self.assertFalse(new.exists())
+        self.assertEqual(text.read_bytes(), b"manual")
+
+    def test_backup_limits_and_expiry(self):
+        from miniagent import changes as c
+        from types import SimpleNamespace
+        d.db.init_db()
+        mid = d.db.add_message(d.db.create_session("记录"), "user", "测试")
+        path = self.a / "文件.txt"
+        args = {"path": path.name, "content": "新"}
+        self.assertIn("-一", c.write_preview(str(self.a), args))
+        tool = SimpleNamespace(source="builtin", name="write_file")
+        with c.tracking(mid, str(self.a), self.fail):
+            with patch.object(c, "LIMIT", 1), self.assertRaises(ValueError):
+                with c.capture(tool, args):
+                    self.fail("没有备份不应写入")
+            with c.capture(tool, args):
+                path.write_bytes(b"new")
+        c.cleanup()
+        self.assertEqual(len(c.records(mid)), 1)
+        with patch.object(c.time, "time", return_value=c.time.time() + 8 * 86400):
+            c.cleanup()
+        self.assertFalse(c.records(mid))
+        self.assertEqual(path.read_bytes(), b"new")
+
+    def test_task_center(self):
+        app = self.make_app()
+        app.open_tasks()
+        first = d.db.create_session("资料", workspace=str(self.a))
+        second = d.db.create_session("表格", workspace=str(self.b))
+        d.db.add_message(first, "user", "你好")
+        self.assertFalse(d.db.list_tasks())
+        mid = d.db.add_message(first, "user", "汇总")
+        d.db.set_task_status(mid, "已完成")
+        d.db.add_message(first, "assistant", "汇总结果")
+        for i in range(d.PAGE_SIZE):
+            d.db.add_message(first, "user", str(i))
+        other = d.db.add_message(second, "user", "核对")
+        d.db.set_task_status(other, "执行中")
+        app._refresh_tasks()
+        self.assertEqual(app.task_tree.item(str(other), "values")[0], "已中断")
+        app.task_tree.selection_set(str(mid))
+        app._open_task()
+        self.assertEqual(app.current_sid, first)
+        self.assertEqual(app.page_index, 1)
+        self.assertIn("汇总结果", app.text.get("1.0", "end"))
+        d.db.clear_messages(first)
+        self.assertEqual([r[0] for r in d.db.list_tasks()], [other])
+        d.db.delete_session(second)
+        self.assertFalse(d.db.list_tasks())
+
+    def test_task_progress(self):
+        app = self.make_app()
+        app.history_bar.grid()
+        call = {"name": "get_time", "arguments": {}}
+        app._render("tool_call", call)
+        self.assertFalse(app.progress_panel.winfo_manager())
+        app._render("tool_result", dict(call, output="ok"))
+        app._render("tool_call", call)
+        self.assertEqual(app.progress_panel.winfo_manager(), "grid")
+        self.assertNotEqual(app.progress_panel.grid_info()["row"], app.history_bar.grid_info()["row"])
+        self.assertIn("已完成 1 步", app.progress_head.cget("text"))
+        self.assertIn("执行中", app.progress_rows.get(1))
+        app.progress_head.invoke()
+        self.assertFalse(app.progress_rows.winfo_manager())
+        app._render("tool_result", dict(call, output="错误：读取失败"))
+        app._render("tool_call", call)
+        app._render("stopped", None)
+        app.pending_final = ""
+        app._render("worker_done", None)
+        self.assertIn("已停止", app.progress_head.cget("text"))
+        app.progress_head.invoke()
+        self.assertIn("失败", app.progress_rows.get(1))
+        self.assertIn("未完成", app.progress_rows.get(2))
+        app._clear_view()
+        self.assertFalse(app.progress_panel.winfo_manager())
+
     def test_replay_after_reload_and_compression(self):
         import time
         from miniagent.llm import LLMResponse, MockLLM, ToolCall
@@ -35,6 +318,7 @@ class WorkspaceTests(unittest.TestCase):
             app.root.update()
         self.assertFalse(app.busy)
         sid = app.current_sid
+        self.assertEqual(d.db.list_tasks()[0][1:3], (sid, "已完成"))
         app._sync_memory(sid)
         messages = app.rt.agent.build_messages("追问")
         self.assertEqual(messages[-4]["reasoning_content"], "one")
@@ -112,8 +396,11 @@ class WorkspaceTests(unittest.TestCase):
         root.withdraw()
         def cleanup():
             root.update_idletasks()
-            for timer in root.tk.call("after", "info"):
-                root.after_cancel(timer)
+            for timer in root.tk.splitlist(root.tk.call("after", "info")):
+                try:
+                    root.tk.call("after", "cancel", timer)
+                except d.tk.TclError:
+                    pass
             root.destroy()
         self.addCleanup(cleanup)
         app = d.DesktopApp(root, rt, str(self.base), False)
@@ -328,11 +615,19 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(sid_b, app._session_items)
 
     def test_remove_project_sessions_keeps_disk_folder(self):
+        from datetime import datetime
+        from miniagent import schedule as s
         self.assertTrue(d.db.init_db())
         sid_a = d.db.create_session("甲目录会话", workspace=str(self.a))
         sid_b = d.db.create_session("乙目录会话", workspace=str(self.b))
         legacy = d.db.create_session("老版本空目录会话")
+        for folder, kind in ((self.a, "执行"), (self.b, "执行"), (self.b, "提醒")):
+            s.create(datetime.now(), s.DAILY, kind, "测试", str(folder))
+        d.db.hide_workspace(str(self.b))
+        self.assertEqual(len(s.sql("SELECT * FROM schedules WHERE enabled=1")), 3)
         deleted = d.db.delete_sessions_in_workspace(str(self.b), str(self.a))
+        self.assertEqual([row["enabled"] for row in s.sql("SELECT enabled FROM schedules ORDER BY id")],
+                         [1, 0, 1])
         self.assertEqual(deleted, [sid_b])
         remaining = {r["id"] for r in d.db.list_sessions(limit=100)}
         self.assertIn(sid_a, remaining)

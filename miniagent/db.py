@@ -49,6 +49,12 @@ def init_db() -> bool:
                      "WHEN OLD.id=(SELECT boundary FROM summaries WHERE session_id=OLD.session_id) "
                      "BEGIN DELETE FROM summaries WHERE session_id=OLD.session_id; END")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_sid ON messages(session_id, id)")
+        # 任务跟随发起它的消息，清空会话时一起删除。
+        if "task_status" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
+            conn.execute("ALTER TABLE messages ADD COLUMN task_status TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks ON messages(id) WHERE task_status IS NOT NULL")
+        conn.execute("CREATE TABLE IF NOT EXISTS schedules (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                     "due REAL, cycle TEXT, kind TEXT, body TEXT, workspace TEXT, enabled INTEGER, note TEXT)")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS trajectory ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
@@ -225,12 +231,20 @@ def hide_workspace(path: Any) -> None:
     _set_ws_field(path, "hidden", 1)
 
 
+def _pause_workspace_tasks(conn, path):
+    key = workspace_key(path)
+    rows = conn.execute("SELECT id,workspace FROM schedules WHERE kind='执行' AND enabled=1").fetchall()
+    conn.executemany("UPDATE schedules SET enabled=0,note='项目已移除' WHERE id=?",
+                     [(mid,) for mid, folder in rows if workspace_key(folder) == key])
+
+
 def remove_workspace(path: Any) -> None:
     try:
         conn = _connect()
         stored = _find_ws_row(conn, normalize_workspace(path))
         if stored is not None:
             conn.execute("DELETE FROM workspaces WHERE path=?", (stored,))
+            _pause_workspace_tasks(conn, path)
             conn.commit()
         conn.close()
     except Exception:
@@ -240,6 +254,13 @@ def remove_workspace(path: Any) -> None:
 def delete_sessions_in_workspace(path: Any, default_workspace: str = "", release=None) -> List[str]:
     """删除显式属于某项目的会话；只有目标恰好是默认目录时才顺带清 workspace='' 的老会话。"""
     target_key = workspace_key(path)
+    # 仅隐藏项目不影响自动化，确认移除时先停用，再清理会话。
+    conn = _connect()
+    try:
+        with conn:
+            _pause_workspace_tasks(conn, path)
+    finally:
+        conn.close()
     default_key = workspace_key(default_workspace) if default_workspace else ""
     doomed = []
     try:
@@ -342,10 +363,43 @@ def add_message(sid, role, content, meta=None):
     try:
         with conn:
             now = time.time()
-            conn.execute("INSERT INTO messages (session_id,role,content,ts,meta) VALUES (?,?,?,?,?)",
+            cursor = conn.execute("INSERT INTO messages (session_id,role,content,ts,meta) VALUES (?,?,?,?,?)",
                          (sid, role, content or "", now, json.dumps(meta, ensure_ascii=False) if meta else None))
             if not conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, sid)).rowcount:
                 raise ValueError("会话不存在")
+            return cursor.lastrowid
+    finally:
+        conn.close()
+
+
+def set_task_status(mid, status):
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute("UPDATE messages SET task_status=? WHERE id=? AND role='user'", (status, mid))
+    finally:
+        conn.close()
+
+
+def list_tasks(limit=100):
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT m.id,m.session_id,m.task_status,m.ts,substr(m.content,1,100),s.title "
+            "FROM messages m JOIN sessions s ON s.id=m.session_id "
+            "WHERE m.task_status IS NOT NULL ORDER BY m.id DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+
+
+def task_offset(sid, mid):
+    # 优先定位紧跟该请求的回复。中止时可能没有回复。
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT count(*), (SELECT role FROM messages WHERE session_id=? "
+                           "AND id>? ORDER BY id LIMIT 1) FROM messages WHERE session_id=? AND id>?",
+                           (sid, mid, sid, mid)).fetchone()
+        return row[0] - int(row[1] == "assistant")
     finally:
         conn.close()
 
@@ -446,6 +500,15 @@ def clear_trace(sid: str) -> None:
 
 if __name__ == "__main__":
     print("db:", db_path(), "init:", init_db())
+
+
+def get_summary(sid):
+    conn = _connect()
+    try:
+        return conn.execute("SELECT boundary, body FROM summaries WHERE session_id=?",
+                            (sid,)).fetchone() or (0, "")
+    finally:
+        conn.close()
 
 
 def active_context(sid, limit, detailed=False):

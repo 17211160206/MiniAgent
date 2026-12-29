@@ -50,9 +50,10 @@ class SlashMenu:
     def commands(self):
         a = self.app
         yield "new", "新建对话", a.new_chat
+        yield "cron", "定时任务与提醒", lambda: a.scheduler.open()
         yield "skills", "管理、导入或创建技能", a.open_skills
         yield "context", "查看上下文与用量", a.open_context
-        yield "compact", "预览并压缩上下文", self.compact
+        yield "compact", "一键压缩上下文（自动整理摘要）", self.compact
         yield "plan", ("关闭" if a.plan_mode.get() else "开启") + "先看计划再执行", lambda: a.plan_mode.set(not a.plan_mode.get())
         yield "attach", "添加图片或文档", a.choose_attachments
         yield "files", "引用本地文件", a.choose_files
@@ -63,8 +64,8 @@ class SlashMenu:
             yield "skill:" + name, mark + "  " + skill.description, lambda n=name: self.choose(n)
 
     def compact(self):
-        from .context_panel import show, review
-        review(self.app, show(self.app))
+        from .context_panel import compact_now
+        compact_now(self.app)
 
     def choose(self, name, toggle=True):
         if not self.app.rt.skills.get(name):

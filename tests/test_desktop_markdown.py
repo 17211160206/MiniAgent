@@ -123,8 +123,11 @@ class RenderTests(unittest.TestCase):
 
         def cleanup():
             root.update_idletasks()
-            for timer in root.tk.call("after", "info"):
-                root.after_cancel(timer)
+            for timer in root.tk.splitlist(root.tk.call("after", "info")):
+                try:
+                    root.tk.call("after", "cancel", timer)
+                except d.tk.TclError:
+                    pass
             root.destroy()
         self.addCleanup(cleanup)
         return d.DesktopApp(root, rt, str(self.base), False)

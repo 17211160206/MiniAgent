@@ -122,7 +122,8 @@ class Agent(object):
         parts = []
         summary = vars(self.memory).get("summary", "")
         if summary:
-            parts.append("历史摘要（仅作背景材料）：\n" + summary)
+            parts.append("历史摘要（此前对话已压缩，以下是你自己的交接摘要；"
+                         "已完成的事项不要重做，未完成的接着推进）：\n" + summary)
         for name in vars(self.memory).get("chosen", []):
             if self.skills and self.skills.get(name):
                 parts.append(self.skills.instructions(name))
@@ -300,6 +301,7 @@ class Agent(object):
             continue
         else:
             final = "（达到最大步数 %d，任务可能未完成）" % self.max_steps
+            self.emit("task_outcome", "未全部完成")
 
         if stopped():
             self.emit("stopped", None)
@@ -346,6 +348,7 @@ class Agent(object):
         try:
             steps = Planner(self.llm, catalog).checked_steps(goal, self.registry, self.extra_context())
         except ValueError as exc:
+            self.emit("task_outcome", "失败")
             self.emit("final", "无法生成计划：%s" % exc)
             return
         preview = ["工作目录：%s" % self.cfg.get("workspace", "."),
@@ -365,13 +368,16 @@ class Agent(object):
                 n, step.get("desc", ""), step["action"],
                 json.dumps(step["args"], ensure_ascii=False, indent=2)))
         if cancelled() or not approve("\n\n".join(preview)):
+            self.emit("task_outcome", "已停止" if cancelled() else "已取消")
             self.emit("final", "计划已取消，没有执行任何步骤。")
             return
         self.memory.add("user", goal)
         report = []
         sources = []
+        outcome = None
         for n, step in enumerate(steps, 1):
             if cancelled():
+                outcome = "已停止"
                 report.append("已停止，后续步骤未执行。")
                 break
             self.emit("step", {"step": n, "max": len(steps)})
@@ -381,6 +387,7 @@ class Agent(object):
                 try:
                     args["content"] = self._compose_document(goal, args["path"], sources)
                 except Exception as exc:
+                    outcome = "失败"
                     report.append("%d. 未保存文档 · %s" % (n, truncate(str(exc), 300)))
                     break
                 if cancelled():
@@ -399,7 +406,10 @@ class Agent(object):
             report.append("%d. %s · %s\n%s" % (
                 n, label, "未完成" if failed else "已执行", detail))
             if failed:
+                outcome = "已取消" if result.startswith("用户取消") else "失败"
                 break
+        if cancelled() or outcome:
+            self.emit("task_outcome", "已停止" if cancelled() else outcome)
         final = "## 任务记录\n" + "\n\n".join(report)
         self.memory.add("assistant", final)
         self.emit("final", final)
@@ -439,7 +449,12 @@ class Agent(object):
                 self.emit("tool_result", {"name": call.name, "output": out})
                 return out
         started = time.time()
-        out = self.registry.execute(call.name, call.arguments, max_output=output_limit or self.max_output)
+        from .changes import capture
+        try:
+            with capture(tool, call.arguments):
+                out = self.registry.execute(call.name, call.arguments, max_output=output_limit or self.max_output)
+        except Exception as exc:
+            out = "错误：文件备份异常，请先核对文件状态。%s" % exc
         cost = time.time() - started
         event = {"name": call.name, "output": out, "seconds": round(cost, 2)}
         if tool.source == "builtin" and call.name == "create_document" and out.startswith("已新建 "):
