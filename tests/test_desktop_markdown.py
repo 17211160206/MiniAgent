@@ -132,6 +132,126 @@ class RenderTests(unittest.TestCase):
         self.addCleanup(cleanup)
         return d.DesktopApp(root, rt, str(self.base), False)
 
+    def test_table_wheel_scrolls_chat_once(self):
+        app = self.make_app()
+        root = app.root
+        root.attributes("-alpha", 0)
+        root.geometry("960x720")
+        root.deiconify()
+        root.update()
+        app._clear_view()
+        app._rich_answer("开头\n" * 40 + "\n|列|" + "数据|" * 10 + "\n|" +
+                         "---|" * 11 + "\n" + ("|值|" + "内容|" * 10 + "\n") * 40)
+        root.update()
+        app._latest()
+        root.update()
+        table = next(w for w in app.text.winfo_children() if getattr(w, "report_table", False))
+        grid = next(w for w in table.winfo_children() if isinstance(w, d.ttk.Treeview))
+        grid.yview_moveto(0.4)
+        root.update()
+        before = grid.yview()
+        top = app.text.yview()[0]
+        grid.event_generate("<MouseWheel>", delta=120)
+        root.update()
+        moved = app.text.yview()[0]
+        self.assertLess(moved, top)
+        self.assertFalse(app.follow_output)
+        self.assertEqual(grid.yview(), before)
+        grid.event_generate("<MouseWheel>", delta=-120, state=4)
+        root.update()
+        self.assertGreater(grid.yview()[0], before[0])
+        grid.event_generate("<MouseWheel>", delta=-120, state=1)
+        root.update()
+        self.assertGreater(grid.xview()[0], 0)
+        self.assertEqual(app.text.yview()[0], moved)
+        app.text.event_generate("<MouseWheel>", delta=-120)
+        root.update()
+        self.assertTrue(app.follow_output)
+        self.assertAlmostEqual(app.text.yview()[0], top, places=3)
+
+    def test_report_inline_and_local_links(self):
+        app = self.make_app()
+        t = app.text
+        path = self.base / "演示表.xlsx"
+        path.touch()
+        (self.base / "不打开.exe").touch()
+        self.assertIsNone(app._report_file("不打开.exe"))
+        self.assertIsNone(app._report_file("../外部.xlsx"))
+        self.assertIsNone(app._report_file(r"\\host\share\演示表.xlsx"))
+        app._clear_view()
+        app._rich_answer("10. **`演示表.xlsx`** 含 `汇总`、`明细` 和 `solve()`。\n\n> 仅供参考")
+        self.assertEqual(plain_inline("**`示例.xlsx`**"), "示例.xlsx")
+        self.assertNotIn("`", t.get("1.0", "end"))
+        self.assertFalse(t.tag_cget("f_code", "background"))
+        tags = t.tag_names(t.search("演示表", "1.0"))
+        self.assertTrue({"md_action", "f_code", "f_b"}.issubset(tags))
+        self.assertNotIn("f_mono", t.tag_names(t.search("汇总", "1.0")))
+        self.assertIn("f_mono", t.tag_names(t.search("solve", "1.0")))
+        self.assertNotIn("quote", t.tag_names(t.search("仅供参考", "1.0")))
+        self.assertEqual(list(app._link_targets.values()), [str(path)])
+        with patch.object(app, "_md_target", return_value=next(iter(app._link_targets))), \
+                patch.object(d.os, "startfile", create=True) as opened:
+            app._md_click(None)
+            opened.assert_called_once_with(str(path))
+            path.unlink()
+            with patch.object(d.messagebox, "showerror") as warning:
+                app._md_click(None)
+                warning.assert_called_once()
+            self.assertEqual(opened.call_count, 1)
+        app._clear_view()
+        self.assertFalse(app._link_targets)
+
+    def test_stream_blocks_match_history(self):
+        app = self.make_app()
+        app._clear_view()
+        app.follow_output = True
+        app.busy = True
+        app._render("delta", "## 结果\n\n- **`汇总`**\n")
+        self.assertTrue(app.text.tag_ranges("h2"))
+        app._render("delta", "\n说明\n\n```py\n# 测试\n\n")
+        app._render("delta", "pass\n```")
+        full = "".join(app.answer_buf)
+        app._close_answer(full)
+        rendered = app.text.get("1.0", "end")
+        self.assertEqual(app._reply_texts[-1], full)
+        app._clear_view()
+        app._insert_agent_label()
+        app._rich_answer(full)
+        self.assertEqual(rendered, app.text.get("1.0", "end"))
+
+    def test_table_expands_full_row(self):
+        app = self.make_app()
+        app._clear_view()
+        detail = "长内容" * 30
+        app._rich_answer("|说明|数量|\n|---|---|\n|%s|1,200|\n|另一行|16|" % detail)
+        frame = next(w for w in app.text.winfo_children() if getattr(w, "report_table", False))
+        grid = next(w for w in frame.winfo_children() if isinstance(w, d.ttk.Treeview))
+        self.assertEqual(str(grid.column("col1", "anchor")), "e")
+        toggle = next(b for w in frame.winfo_children() for b in w.winfo_children()
+                      if isinstance(b, d.tk.Button) and b["text"] == "展开本行")
+        toggle.invoke()
+        label = next(w for w in frame.winfo_children() if isinstance(w, d.tk.Label))
+        self.assertIn(detail, label["text"])
+        toggle.invoke()
+        self.assertFalse(label.winfo_manager())
+
+    def test_long_code_copy_and_expand(self):
+        app = self.make_app()
+        app._clear_view()
+        code = "\n".join("n = %d" % n for n in range(42))
+        app._rich_answer("```py\n" + code + "\n```")
+        t = app.text
+        fold = next(name for name in t.tag_names() if name.startswith("fold_code_"))
+        buttons = [b for w in t.winfo_children() for b in w.winfo_children() if isinstance(b, d.tk.Button)]
+        self.assertTrue(t.tk.getboolean(t.tag_cget(fold, "elide")))
+        buttons[1].invoke()
+        self.assertFalse(t.tk.getboolean(t.tag_cget(fold, "elide")))
+        with patch.object(app.root, "clipboard_clear"), patch.object(app.root, "clipboard_append") as copy:
+            buttons[0].invoke()
+            copy.assert_called_once_with(code)
+        app._clear_view()
+        self.assertNotIn(fold, t.tag_names())
+
     def test_rich_render_tags(self):
         app = self.make_app()
         app._rich_answer(SAMPLE)
@@ -358,16 +478,16 @@ class RenderTests(unittest.TestCase):
                                   "arguments": {"command": "echo hi"}, "risky": False})
         self.assertEqual(len(app._pending_tools), 1)
         card = app._pending_tools[0]
-        labels = [w.cget("text") for w in card["frame"].winfo_children()
-                  if isinstance(w, d.tk.Label)]
-        self.assertIn("$ echo hi", labels)
+        self.assertEqual(card["preview"], "$ echo hi")
         app._render("tool_result", {"name": "run_command", "output": "hi\n", "seconds": 0.1})
         self.assertFalse(app._pending_tools)
         self.assertEqual(str(card["status"].cget("text")), "✓")
         self.assertIn("0.1", card["badge"].cget("text"))
+        self.assertFalse(card["details"].winfo_manager())
         card["toggle"].invoke()
         root.update()
         self.assertIn("hi", card["details"].get("1.0", "end"))
+        self.assertIn("$ echo hi", card["details"].get("1.0", "end"))
         app._render("tool_call", {"name": "read_file", "arguments": {"path": "x"},
                                   "risky": False})
         app._render("tool_result", {"name": "read_file", "output": "错误：文件不存在"})

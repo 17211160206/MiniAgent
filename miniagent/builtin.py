@@ -9,6 +9,8 @@ import io
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import locale
 import sys
@@ -20,6 +22,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+from . import scratch
 from .tools import ToolError, tool
 from .util import LOG, api_request, is_within, safe_join, truncate
 
@@ -183,10 +186,13 @@ def register_builtins(registry, ctx) -> List[str]:
     def _path(p: str) -> str:
         return safe_join(workspace(), p)
 
-    def _guard(p: str) -> str:
+    def _guard(p: str, skill_read=False) -> str:
         ws = workspace()
         full = _path(p)
         if not is_within(ws, full):
+            skills = getattr(getattr(ctx, "agent", None), "skills", None)
+            if skill_read and skills and skills.resource(full):
+                return full
             raise ToolError("拒绝访问工作目录之外的路径: %s（工作目录: %s）" % (full, ws))
         return full
 
@@ -198,7 +204,7 @@ def register_builtins(registry, ctx) -> List[str]:
         :param offset: 从第几行开始（0 为开头）
         :param limit: 最多读多少行，0 表示全部
         """
-        full = _guard(path)
+        full = _guard(path, skill_read=True)
         if not os.path.isfile(full):
             raise ToolError("文件不存在: %s" % full)
         start, count = max(0, int(offset)), max(0, int(limit))
@@ -251,6 +257,78 @@ def register_builtins(registry, ctx) -> List[str]:
             fh.write(content)
         return "已写入 %s（%d 字符）" % (full, len(content))
 
+    @tool(description="清理本轮任务产生的临时文件（仅限本轮专属临时目录内）")
+    def delete_temp_files(paths: List[str]) -> str:
+        """删除本轮临时目录里的文件或子目录，自动放行。用户原有文件和工作区其他路径会被拒绝。
+        :param paths: 要删除的临时文件或目录路径列表，如 ["%MINIAGENT_TMP%/data.json"]；传 ["%MINIAGENT_TMP%"] 清空本轮全部临时文件
+        """
+        cur = scratch.current()
+        if not cur:
+            raise ToolError("当前没有进行中的任务临时目录，无法清理")
+        if not cur.path:
+            return "本轮尚未创建临时文件，无需清理。"
+        if not paths or not isinstance(paths, list):
+            raise ToolError("paths 必须是非空路径列表")
+        cur.verify()
+        base = os.path.normcase(cur.path)
+        targets = []
+        for raw in paths:
+            text = str(raw or "").strip()
+            if not text:
+                raise ToolError("存在空路径，已拒绝执行")
+            m = re.match(r"^%MINIAGENT_TMP%([/\\]|$)", text, re.I)
+            if m:
+                rel = text[len("%MINIAGENT_TMP%"):].lstrip("/\\")
+                full = os.path.abspath(os.path.join(cur.path, rel)) if rel else os.path.abspath(cur.path)
+            else:
+                full = os.path.abspath(os.path.join(workspace(), text))
+            norm = os.path.normcase(full)
+            if norm != base and not norm.startswith(base + os.sep):
+                raise ToolError("只能删除本轮临时目录（%s）内的临时文件，已拒绝：%s" % (cur.path, text))
+            # 逐级检查真实存在的路径段，拒绝符号链接和目录联接，防止穿透删到外部。
+            part = full
+            while True:
+                if os.path.lexists(part):
+                    info = os.lstat(part)
+                    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+                        raise ToolError("临时路径包含链接，已拒绝删除：%s" % part)
+                if os.path.normcase(part) == base:
+                    break
+                part = os.path.dirname(part)
+            if full not in targets:
+                targets.append(full)
+
+        def _force(func, path, _exc):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+
+        removed, missing, failed = [], [], []
+        for full in sorted(targets, key=len, reverse=True):
+            label = "%MINIAGENT_TMP%" if os.path.normcase(full) == base else (
+                "%MINIAGENT_TMP%/" + _posix(os.path.relpath(full, cur.path)))
+            if not os.path.lexists(full):
+                missing.append(label)
+                continue
+            try:
+                if os.path.isdir(full) and not os.path.islink(full):
+                    shutil.rmtree(full, onerror=_force)
+                else:
+                    os.chmod(full, stat.S_IWRITE)
+                    os.remove(full)
+                removed.append(label)
+            except OSError as exc:
+                failed.append("%s（%s）" % (label, exc.strerror or exc))
+        if failed and not removed:
+            raise ToolError("临时文件清理失败，文件可能被占用：" + "；".join(failed))
+        parts = []
+        if removed:
+            parts.append("已清理 %d 项临时文件：%s" % (len(removed), "、".join(removed[:10])))
+        if missing:
+            parts.append("%d 项本就不存在已跳过" % len(missing))
+        if failed:
+            parts.append("%d 项未能删除（可能被占用）：%s" % (len(failed), "；".join(failed)))
+        return "；".join(parts) or "没有需要清理的临时文件。"
+
     @tool(description="列出目录内容")
     def list_dir(path: str = ".", recursive: bool = False, max_entries: int = 300) -> str:
         """列出目录里的文件和子目录。
@@ -258,13 +336,15 @@ def register_builtins(registry, ctx) -> List[str]:
         :param recursive: 是否递归
         :param max_entries: 最多返回多少条
         """
-        full = _guard(path)
+        full = _guard(path, skill_read=True)
         if not os.path.isdir(full):
             raise ToolError("不是目录: %s" % full)
         items: List[str] = []
         if recursive:
+            package = not is_within(workspace(), full)
             for root, dirs, files in os.walk(full):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                dirs[:] = [d for d in dirs if not d.startswith(".") and
+                           (not package or ctx.agent.skills.resource(os.path.join(root, d)))]
                 for name in dirs + files:
                     items.append(_posix(os.path.relpath(os.path.join(root, name), full)))
                     if len(items) >= max_entries:
@@ -346,7 +426,7 @@ def register_builtins(registry, ctx) -> List[str]:
                 raise ToolError("已拦截高危命令（命中规则 %s）" % pat)
         workdir = _guard(cwd) if cwd else workspace()
         try:
-            proc = subprocess.Popen(command, shell=True, cwd=workdir,
+            proc = subprocess.Popen(command, shell=True, cwd=workdir, env=scratch.child_env(),
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 output, _ = proc.communicate(timeout=max(1, int(timeout)))
@@ -530,13 +610,13 @@ def register_builtins(registry, ctx) -> List[str]:
         """
         tmp = ""
         try:
-            fd, tmp = tempfile.mkstemp(prefix="miniagent_", suffix=".py")
+            fd, tmp = tempfile.mkstemp(prefix="miniagent_", suffix=".py", dir=scratch.directory())
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(code)
             proc = subprocess.run(
                 [sys.executable, "-X", "utf8", tmp],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                timeout=max(1, int(timeout)), cwd=workspace(),
+                timeout=max(1, int(timeout)), cwd=workspace(), env=scratch.child_env(),
             )
         except subprocess.TimeoutExpired:
             return "执行超时（%s 秒）" % timeout
@@ -678,7 +758,7 @@ def register_builtins(registry, ctx) -> List[str]:
                 "reasoning_effort": rt.cfg.get("reasoning_effort", ""),
                 "ui_theme_mode": rt.cfg.get("ui_theme_mode", "dark"),
                 "temperature": rt.cfg.get("temperature", 0.3),
-                "max_tokens": rt.cfg.get("max_tokens", 4096),
+                "max_tokens": rt.cfg.get("max_tokens", 0),
                 "permission_mode": rt.cfg.get("permission_mode", "ask"),
                 "providers": masked_providers(),
                 "models": rt.models.list_models(),
@@ -695,8 +775,8 @@ def register_builtins(registry, ctx) -> List[str]:
             raise ToolError("ui_theme_mode 只能是 dark 或 light")
         if temperature is not None and not (0.0 <= float(temperature) <= 2.0):
             raise ToolError("temperature 必须在 0 到 2 之间")
-        if max_tokens is not None and not (256 <= int(max_tokens) <= 32768):
-            raise ToolError("max_tokens 必须在 256 到 32768 之间")
+        if max_tokens not in (None, 0) and not (256 <= int(max_tokens) <= 32768):
+            raise ToolError("max_tokens 必须为 0（自动）或在 256 到 32768 之间")
         if provider is not None:
             if not isinstance(provider, dict) or not str(provider.get("name", "") or "").strip():
                 raise ToolError("provider 必须包含非空 name")
@@ -818,7 +898,7 @@ def register_builtins(registry, ctx) -> List[str]:
         }, ensure_ascii=False)
 
     registered: List[str] = []
-    for fn in (read_file, write_file, create_document, list_dir, search_files, grep_text,
+    for fn in (read_file, write_file, create_document, delete_temp_files, list_dir, search_files, grep_text,
                run_command, fetch_url, web_search, python_eval,
                remember, recall, get_time):
         t = registry.register_func(fn, source="builtin")
@@ -883,7 +963,7 @@ def register_builtins(registry, ctx) -> List[str]:
             "reasoning_effort": {"type": "string", "description": "思考强度：low / high / max / none，传空字符串恢复服务端默认"},
             "ui_theme_mode": {"type": "string", "description": "界面颜色模式：dark（深色模式）或 light（浅色模式）"},
             "temperature": {"type": "number", "description": "采样温度 0~2，不传表示不修改"},
-            "max_tokens": {"type": "integer", "description": "最大输出 token 数 256~32768，不传表示不修改"},
+            "max_tokens": {"type": "integer", "description": "最大输出 token 数，0 自动或 256~32768，不传表示不修改"},
             "system_prompt": {"type": "string", "description": "系统提示词，不传表示不修改"},
             "active_model": {"type": "string", "description": "要切换到的模型 id（或唯一的模型名），不传表示不切换"},
             "activate_new_model": {"type": "boolean", "description": "新增或更新 model 后是否立即设为当前模型，默认 false"},

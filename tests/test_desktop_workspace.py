@@ -251,16 +251,26 @@ class WorkspaceTests(unittest.TestCase):
         from miniagent.office import create_office
         from types import SimpleNamespace
         original = self.a / "报表.xlsx"
+        lock = self.a / "~$报表.XLSX"
+        lock.write_bytes(b"locked")
+        read = c._read
+        def locked_read(path):
+            if Path(path) == lock:
+                raise PermissionError(path)
+            return read(path)
+        self.assertNotIn(str(lock), c._scan(str(self.a)))
         create_office(str(original), "甲\t乙")
         data = original.read_bytes()
         new = self.a / "新增.docx"
         text = self.a / "文件.txt"
-        with c.tracking(1, str(self.a), self.fail):
+        with c.tracking(1, str(self.a), self.fail), patch.object(c, "_read", locked_read):
             with c.capture(SimpleNamespace(source="builtin", name="run_command"), {}):
                 original.unlink()
+                (self.a / "~$新增.xlsm").write_bytes(b"locked")
                 create_office(str(new), "新内容")
                 text.write_bytes(b"changed")
         rows = c.records(1)
+        self.assertEqual(len(rows), 3)
         self.assertEqual({r["kind"] for r in rows}, {"新增", "删除", "修改"})
         self.assertTrue(all(r["indirect"] for r in rows))
         paths = [str(new), str(original), str(text)]
@@ -317,10 +327,102 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(app.current_sid, first)
         self.assertEqual(app.page_index, 1)
         self.assertIn("汇总结果", app.text.get("1.0", "end"))
-        d.db.clear_messages(first)
+        d.db.delete_session(first)
         self.assertEqual([r[0] for r in d.db.list_tasks()], [other])
         d.db.delete_session(second)
         self.assertFalse(d.db.list_tasks())
+
+    def test_live_progress_and_steering(self):
+        from miniagent.llm import LLMResponse, ToolCall
+        app = self.make_app()
+        agent = app.rt.agent
+        plan = {"steps": [{"step": "读文件", "status": "in_progress"}]}
+        requests = []
+
+        def respond(messages, **kwargs):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                kwargs["on_delta"]("先读文件")
+                return LLMResponse("先读文件", [ToolCall("update_plan", plan)])
+            if len(requests) == 2:
+                app.input.insert("1.0", "只看文件名")
+                app.inject_btn.invoke()
+                self.assertIn("待送入", app.live_label.cget("text"))
+                return LLMResponse("", [ToolCall("read_file", {"path": "文件.txt"}, "old")])
+            kwargs["on_delta"]("新的回答")
+            return LLMResponse("新的回答")
+
+        with patch("desktop.threading.Thread.start"), patch.object(agent.llm, "chat", respond):
+            app.send("整理")
+            app._chat_worker("整理")
+            while not app.events.empty():
+                app._handle(app.events.get_nowait())
+        self.assertFalse(app.busy)
+        self.assertEqual(len(requests), 3)
+        skipped, note = requests[-1][-2:]
+        self.assertEqual(skipped["tool_call_id"], "old")
+        self.assertIn("未执行", skipped["content"])
+        self.assertEqual(note, {"role": "user", "content": "只看文件名"})
+        self.assertEqual(agent.build_messages("").count(note), 1)
+        self.assertEqual(d.db.recent_messages(app.current_sid, 1)[0]["supplements"], ["只看文件名"])
+        self.assertIn("0/1", app.progress_head.cget("text"))
+        self.assertEqual(app.text.tag_cget(app.process_tag, "elide"), "1")
+        self.assertEqual(app.last_reply, "新的回答")
+        self.assertFalse(app.live_bar.winfo_manager())
+        toggle = next(w for w in app.text.winfo_children()
+                      if isinstance(w, d.ui_theme.FlatButton) and "执行过程" in w.cget("text"))
+        toggle.invoke()
+        self.assertFalse(app.text.tag_cget(app.process_tag, "elide"))
+
+    def test_resume_truncated_after_reload(self):
+        from miniagent.llm import LLMResponse, ToolCall, OutputLimit
+        app = self.make_app()
+        agent = app.rt.agent
+        call = LLMResponse("", [ToolCall("record", {"value": "ok"})])
+        script = [call, OutputLimit("第一段"), OutputLimit("第二段"), OutputLimit("第三段"),
+                  *[OutputLimit("第三段")] * 3, call, LLMResponse("任务完成")]
+        def respond(messages, **kwargs):
+            response = script.pop(0)
+            if isinstance(response, OutputLimit):
+                kwargs["on_delta"](response.text)
+                raise response
+            return response
+        with patch("desktop.threading.Thread.start"), patch.object(agent.llm, "chat", respond), \
+                patch.object(agent, "_run_tool", return_value="记录成功") as execute:
+            app.send("整理")
+            app._chat_worker("整理")
+            while not app.events.empty():
+                app._handle(app.events.get_nowait())
+            self.assertIn("第一段第二段第三段", app.last_reply)
+            app._show_page(0)
+            btn = next(w for w in app.text.winfo_children()
+                       if isinstance(w, d.ui_theme.FlatButton) and w.cget("text") == "继续执行")
+            btn.invoke()
+            from miniagent.agent import RESUME
+            app._chat_worker(RESUME)
+            while not app.events.empty():
+                app._handle(app.events.get_nowait())
+            self.assertEqual(execute.call_count, 1)
+            self.assertEqual(app.last_reply, "任务完成")
+
+    def test_late_supplement_is_restored(self):
+        app = self.make_app()
+        with patch("desktop.threading.Thread.start"):
+            app.send("开始")
+        app._render("final", "完成")
+        app.input.insert("1.0", "补充")
+        app.send()
+        app.input.insert("1.0", "草稿")
+        app._render("worker_done", None)
+        self.assertEqual(app.input.get("1.0", "end-1c"), "补充\n草稿")
+        self.assertFalse(app.busy)
+
+    def test_live_wait_and_plan_validation(self):
+        from miniagent.live_progress import status_text, parse_plan
+        self.assertIn("已等待模型 65 秒", status_text("等待模型回复", 90, 65))
+        self.assertIn("01:30", status_text("正在读取", 90, 5))
+        with self.assertRaises(ValueError):
+            parse_plan({"steps": [{"step": "读", "status": "in_progress"}] * 2})
 
     def test_task_progress(self):
         app = self.make_app()
@@ -374,12 +476,12 @@ class WorkspaceTests(unittest.TestCase):
         app._sync_memory(sid)
         self.assertEqual(len(app.rt.agent.build_messages("追问")), 2)
 
-    def test_clear_only_owned_uploads_and_trace(self):
+    def test_delete_only_owned_uploads_and_trace(self):
         d.db.init_db()
         sid = d.db.create_session()
         d.db.add_message(sid, "user", "[[file:other|abc]]", {"uploads": ["mine"]})
         d.db.add_trace(sid, "step", "1")
-        self.assertEqual(d.db.clear_messages(sid), ["mine"])
+        self.assertEqual(d.db.delete_session(sid), ["mine"])
         self.assertFalse(d.db.list_trace(sid))
         d.db.delete_session(sid)
         with self.assertRaises(ValueError):
@@ -401,9 +503,6 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(labels(), ["—"] * 4)
         app._load_session(sid)
         self.assertEqual(labels(), ["60", "60.0%", "400", "15.0 tok/s"])
-        app.clear_chat()
-        self.assertEqual(labels(), ["—"] * 4)
-        self.assertFalse(d.db.session_usage(sid))
 
     def test_command_decoding(self):
         from miniagent.builtin import _decode_command
@@ -721,6 +820,44 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(sources[0]["text"], "一")
         self.assertIn("B2=135", sources[1]["text"])
         self.assertEqual(list(office_lines(str(self.a / "汇总.docx"))), ["汇总", "杭州 135"])
+
+    def test_follow_stream_and_resume(self):
+        app = self.make_app()
+        app.root.attributes("-alpha", 0)
+        app.root.geometry("880x600")
+        app.root.deiconify()
+        app.root.update()
+        app._clear_view()
+        app.busy = True
+        app._start_live(False)
+        for mode in ("light", "dark"):
+            app.set_theme_mode(mode, False)
+            app._render("delta", "很长的回答\n" * 120)
+            app.root.update()
+            self.assertGreater(app.text.yview()[1], 0.999)
+            app.text.event_generate("<MouseWheel>", delta=120)
+            app.root.update()
+            anchor = app.text.index("@0,0")
+            self.assertFalse(app.follow_output)
+            self.assertTrue(app.jump_latest.winfo_ismapped())
+            app._render("delta", "继续生成\n" * 20)
+            app.root.update()
+            self.assertEqual(anchor, app.text.index("@0,0"))
+            app.jump_latest.invoke()
+            app.root.update()
+            self.assertTrue(app.follow_output)
+            self.assertFalse(app.jump_latest.winfo_ismapped())
+            self.assertGreater(app.text.yview()[1], 0.999)
+            app._scroll_chat("moveto", 0.2)
+            self.assertFalse(app.follow_output)
+            app.root.update()
+            position = app.text.index("@0,0")
+            app._close_answer("".join(app.answer_buf))
+            app.answer_buf = []
+            app.root.update()
+            self.assertEqual(position, app.text.index("@0,0"))
+            app._scroll_chat("moveto", 1)
+            self.assertTrue(app.follow_output)
 
     def test_small_window_scrolling(self):
         app = self.make_app()

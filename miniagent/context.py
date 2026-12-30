@@ -27,13 +27,14 @@ def breakdown(agent, messages=None, tools=None):
     from .agent import FALLBACK_INSTRUCTION
     if messages is None:
         messages = agent.build_messages("", replay_images=False)
-        tools = agent.registry.schemas()
+        tools = agent.chat_tools() if getattr(agent, "live_progress", False) is True else agent.registry.schemas()
         if tools and agent.fallback_enabled:
             messages[0]["content"] += "\n\n" + FALLBACK_INSTRUCTION
     mem = agent.memory
     summary = estimate(getattr(mem, "summary", ""))
     skill = estimate(agent.skills.catalog()) if agent.skills else 0
-    skill += max(0, estimate(agent.extra_context()) - summary) if getattr(mem, "chosen", []) else 0
+    selected = getattr(mem, "turn_skills", getattr(mem, "chosen", []))
+    skill += max(0, estimate(agent.extra_context()) - summary) if selected else 0
     values = [0, estimate(tools), 0, summary, 0, 0, 0, skill]
     for message in messages:
         role = message["role"]

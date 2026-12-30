@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Dict, List, Optional
 
+from . import db
 from .agent import Agent, AgentContext
 from .builtin import register_builtins
 from .config import DEFAULT_HOME, Config
@@ -36,6 +37,8 @@ class Runtime(object):
                  llm_script=None):
         self.cfg = cfg
         self.home = os.path.abspath(home or DEFAULT_HOME)
+        # 数据库与配置、记忆一样跟随 rt.home：测试或 --home 时自动隔离，不写正式库。
+        db.set_home(self.home)
         self.registry = Registry()
         self.memory = Memory(self.home, session=session,
                              max_history=int(cfg.get("max_history", 40)))
@@ -212,6 +215,7 @@ class Runtime(object):
         return "\n".join(lines)
 
     def shutdown(self) -> None:
+        db.reset_home(self.home)
         try:
             self.kernel.dispose()
         except Exception:

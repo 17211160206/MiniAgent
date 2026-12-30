@@ -286,7 +286,7 @@ def parse_inline(text: str) -> List[Tuple[Any, ...]]:
     return out
 
 
-def plain_inline(text: str) -> str:
+def plain_inline(text: str, _depth=0) -> str:
     """去掉行内标记，留下纯文字（表格单元格、标题等用）。"""
     parts: List[str] = []
     for token in parse_inline(text or ""):
@@ -295,6 +295,8 @@ def plain_inline(text: str) -> str:
             parts.append(token[1] if token[1] else "图片")
         elif kind == "footnote":
             parts.append("[%s]" % token[1])
+        elif kind in ("strong", "em", "strong_em", "strike") and _depth < 6:
+            parts.append(plain_inline(token[1], _depth + 1))
         else:
             parts.append(str(token[1]))
     return "".join(parts)

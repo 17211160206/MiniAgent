@@ -15,7 +15,8 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from .llm import BaseLLM, LLMError, LLMResponse, ToolCall
+from .llm import BaseLLM, LLMError, LLMResponse, OpenAICompatLLM, OutputLimit, ToolCall
+from . import scratch
 from .tools import Registry, Tool
 from .util import LOG, truncate
 
@@ -42,8 +43,23 @@ class AgentContext(object):
         self.agent.emit(kind, data)
 
 
+RESUME = "继续上次未完成的任务。先核对已有结果，不重复已完成的操作；从中断处继续，分小步输出。"
+
+
 class _Stopped(Exception):
     """用户在两次工具调用之间或流式输出时请求停止。"""
+
+
+def _join_output(prefix, text):
+    if not prefix or text.startswith(prefix):
+        return text
+    if text.strip() and prefix.endswith(text.strip()):
+        return prefix
+    # 仅消除长片段的重复，避免吞掉正常重复的标点。
+    for n in range(min(len(prefix), len(text), 512), 7, -1):
+        if prefix.endswith(text[:n]):
+            return prefix + text[n:]
+    return prefix + text
 
 
 class Agent(object):
@@ -63,6 +79,7 @@ class Agent(object):
         self.auto_confirm = bool(cfg.get("auto_confirm", False))
         self.fallback_enabled = bool(cfg.get("fallback_text_protocol", True))
         self.extra_system: List[str] = []
+        self.live_progress = False
         # 插件化内核（可选）：由 Runtime.build 注入；直接构造 Agent 时为 None，
         # 所有行为与改造前完全一致，保证现有调用方不受影响。
         self.kernel = None
@@ -84,7 +101,7 @@ class Agent(object):
             env_block = ("\n# 运行环境\n- 系统: %s %s\n- 工作目录: %s\n- Agent: MiniAgent 0.1"
                          % (platform.system(), platform.release(),
                             os.path.abspath(self.cfg.get("workspace", "."))))
-            parts = [base, env_block]
+            parts = [base, env_block, scratch.RULE]
             if self.skills:
                 catalog = self.skills.catalog()
                 if catalog:
@@ -93,7 +110,7 @@ class Agent(object):
                 parts.append("\n" + "\n".join(self.extra_system))
             return "\n".join(p for p in parts if p).strip()
 
-        parts = [str(self.cfg.get("system_prompt", "")).strip()]
+        parts = [str(self.cfg.get("system_prompt", "")).strip(), scratch.RULE]
         parts.append("\n# 运行环境\n- 系统: %s %s\n- 工作目录: %s\n- Agent: MiniAgent 0.1"
                      % (platform.system(), platform.release(), os.path.abspath(self.cfg.get("workspace", "."))))
         if self.skills:
@@ -124,7 +141,7 @@ class Agent(object):
         if summary:
             parts.append("历史摘要（此前对话已压缩，以下是你自己的交接摘要；"
                          "已完成的事项不要重做，未完成的接着推进）：\n" + summary)
-        for name in vars(self.memory).get("chosen", []):
+        for name in vars(self.memory).get("turn_skills", vars(self.memory).get("chosen", [])):
             if self.skills and self.skills.get(name):
                 parts.append(self.skills.instructions(name))
         return "\n\n".join(parts)
@@ -175,11 +192,19 @@ class Agent(object):
             msgs.append({"role": "user", "content": self._user_content_with_docs(user_input)})
         return msgs
 
+    def chat_tools(self):
+        tools = list(self.registry.schemas())
+        if self.live_progress:
+            from .live_progress import SCHEMA
+            tools = [t for t in tools if t["function"]["name"] != "update_plan"] + [SCHEMA]
+        return tools
+
     # ── 主循环 ──
+    @scratch.scoped
     def chat(self, user_input: str, stream: bool = True,
              cancelled: Optional[Callable[[], bool]] = None,
              images: Optional[List[str]] = None,
-             want_title: bool = False) -> str:
+             want_title: bool = False, steering=None) -> str:
         def stopped() -> bool:
             return cancelled is not None and cancelled()
 
@@ -216,49 +241,135 @@ class Agent(object):
             parts.extend({"type": "image_url", "image_url": {"url": url}} for url in images)
             if parts:
                 messages[-1]["content"] = parts
-        tools = self.registry.schemas() or None
+        tools = self.chat_tools() or None
         if tools and self.fallback_enabled:
             # 把降级协议说明附加到 system，模型不支持 tools 时才用得上
             messages[0]["content"] += "\n\n" + FALLBACK_INSTRUCTION
 
+        from . import task_limits, usage
+        guard = task_limits.Guard(self.cfg) if self.live_progress else None
+        limit = guard.options["rounds"] if guard else self.max_steps
+        if guard and user_input == RESUME:
+            history = self.memory.history()
+            if len(history) >= 2 and history[-2].get("resume_available"):
+                guard.restore(history[-2].get("protocol", []))
+
+        def take_notes():
+            if steering is None or stopped() or (limit and step >= limit):
+                return False
+            notes = steering.drain()
+            if not notes:
+                return False
+            text = "\n".join(notes)
+            messages.append({"role": "user", "content": text})
+            if guard:
+                guard.recent.clear()
+                guard.protected.clear()
+                guard.failures = 0
+            self.emit("steered", text)
+            return True
+
         final = ""
-        for step in range(1, self.max_steps + 1):
+        step = 0
+        retries = stalled = 0
+        seen_text = ""
+        recovery = []
+        partial = ""
+        reason = ""
+        resume_note = ""
+        while not limit or step < limit:
             if stopped():
                 break
-            self.emit("step", {"step": step, "max": self.max_steps})
-            if vars(self.memory).get("track_context", False):
-                from .context import breakdown
-                self.emit("context_usage", breakdown(self, messages, tools))
+            step += 1
+            self.emit("step", {"step": step, "max": limit, "recovering": bool(recovery)})
+            if guard or vars(self.memory).get("track_context", False):
+                from .context import breakdown, capacity
+                values = breakdown(self, messages + recovery, tools)
+                cap = capacity(self.cfg)
+                if guard and step > 1 and cap and sum(values) >= cap * 0.85:
+                    if task_limits.compact(messages, turn_start, cap):
+                        values = breakdown(self, messages + recovery, tools)
+                        self.emit("task_notice", "已在本机压缩早期执行记录，保留最近操作和补充要求。")
+                    if sum(values) >= cap * 0.98:
+                        final = "上下文接近上限，已停止。请压缩历史或缩小任务范围后继续。"
+                        self.emit("task_outcome", "未全部完成")
+                        break
+                self.emit("context_usage", values)
             thought_sent = [False]
 
             def push_thought(text: str) -> None:
                 if stopped():
                     raise _Stopped()
                 thought_sent[0] = True
-                self.emit("thought_delta", text)
+                if not partial:
+                    self.emit("thought_delta", text)
 
             try:
                 on_delta = push_delta if stream else None
-                call_kwargs: Dict[str, Any] = {"tools": tools, "stream": stream, "on_delta": on_delta}
+                request = messages + recovery if recovery else messages
+                call_kwargs: Dict[str, Any] = {"tools": None if partial else tools,
+                                               "stream": stream, "on_delta": on_delta}
+                if recovery and isinstance(llm, OpenAICompatLLM):
+                    call_kwargs["concise_retry"] = True
                 if stream:
                     call_kwargs["on_reasoning"] = push_thought
                 # 官方建议只在会话第一次请求上开标题，避免每步都等标题生成
                 if want_title and step == 1:
                     call_kwargs["title"] = True
-                try:
-                    resp: LLMResponse = llm.chat(messages, **call_kwargs)
-                except TypeError as exc:
-                    msg = str(exc)
-                    if "on_reasoning" in msg:
-                        call_kwargs.pop("on_reasoning", None)
-                    elif "title" in msg:
-                        call_kwargs.pop("title", None)
-                    else:
-                        raise
-                    resp = llm.chat(messages, **call_kwargs)
+                with usage.bill_to(guard.charge if guard else None):
+                    try:
+                        resp: LLMResponse = llm.chat(request, **call_kwargs)
+                    except TypeError as exc:
+                        msg = str(exc)
+                        if "on_reasoning" in msg:
+                            call_kwargs.pop("on_reasoning", None)
+                        elif "title" in msg:
+                            call_kwargs.pop("title", None)
+                        else:
+                            raise
+                        resp = llm.chat(request, **call_kwargs)
+                if guard:
+                    guard.check_cost()
             except _Stopped:
                 break
+            except OutputLimit as exc:
+                if not guard:
+                    final = "模型调用失败：%s" % exc
+                    self.emit("error", final)
+                    return final
+                guard.check_cost()
+                # 半截工具参数必须整批丢弃。降级协议的 JSON 也不能拼接执行。
+                rebuild = exc.has_tools or bool(re.search(r'```(?:json)?\s*[\[{].*?"(?:tool|tool_name|arguments)"', exc.text, re.S))
+                # 只把新增正文算作进展。重复段落、空白、纯思考和半截工具参数都不算。
+                merged = partial if rebuild else _join_output(partial, exc.text)
+                added = re.sub(r"[\W_]+", "", merged[len(partial):]).casefold()
+                if added and added not in seen_text:
+                    seen_text += added
+                    partial = merged
+                    reason += exc.reasoning or ""
+                    stalled = 0
+                else:
+                    stalled += 1
+                if guard.reason or stalled >= 3 or (limit and step >= limit):
+                    resume_note = guard.reason or ("已达到设置的轮数上限。" if limit and step >= limit
+                                                    else "连续三次截断都没有新增有效正文。")
+                    break
+                retries += 1
+                guard.restore(messages[turn_start:])
+                recovery = []
+                if partial:
+                    recovery.append({"role": "assistant", "content": partial, "reasoning_content": reason})
+                    instruction = "请从最后一个字接着写完正文，保持格式，不重复前文，不执行工具。"
+                else:
+                    instruction = ("刚才达到输出上限，未执行该次调用。请精简推理、分小步完成，"
+                                   "一次只返回一个完整操作，先核对已有工具结果，勿重做。")
+                recovery.append({"role": "user", "content": instruction})
+                self.emit("recovering", {"attempt": retries, "text": bool(partial)})
+                continue
             except LLMError as exc:
+                if recovery:
+                    resume_note = "自动恢复未成功，请检查模型服务后继续。"
+                    break
                 final = "模型调用失败：%s" % exc
                 self.emit("error", final)
                 return final
@@ -270,46 +381,91 @@ class Agent(object):
 
             if stopped():
                 break
-            if resp.reasoning_content and not thought_sent[0]:
+            if resp.reasoning_content and not thought_sent[0] and not partial:
                 self.emit("thought_delta", resp.reasoning_content)
             if getattr(resp, "title", None):
                 self.emit("title", str(resp.title).strip())
             calls = list(resp.tool_calls)
-            if not calls and resp.content and self.fallback_enabled and tools:
+            if partial and (calls or not resp.content.strip() or _join_output(partial, resp.content) == partial):
+                resume_note = "续写没有返回新的正文。"
+                break
+            if not partial and not calls and resp.content and self.fallback_enabled and tools:
                 calls = self._parse_text_calls(resp.content)
 
+            recovery = []
+            retries = stalled = 0
+            seen_text = ""
             if not calls:
-                final = resp.content or "（模型未返回内容）"
+                final = _join_output(partial, resp.content) or "（模型未返回内容）"
+                partial = ""
                 answer = {"role": "assistant", "content": final}
-                if resp.reasoning_content is not None:
-                    answer["reasoning_content"] = resp.reasoning_content
+                if reason or resp.reasoning_content is not None:
+                    answer["reasoning_content"] = reason + (resp.reasoning_content or "")
+                    reason = ""
                 messages.append(answer)
+                if guard and guard.reason:
+                    self.emit("task_notice", guard.reason)
+                    break
+                if take_notes():
+                    final = ""
+                    continue
                 break
 
             # 有工具调用时，先记录 assistant 的意图
             messages.append(self._assistant_with_calls(resp, calls))
+            if resp.content and resp.tool_calls:
+                self.emit("milestone", resp.content)
             for call in calls:
                 if stopped():
                     break
-                result = self._run_tool(call)
+                # 即使跳过旧操作，也要为每个调用补齐结果，才能继续多轮对话。
+                if guard and guard.reason:
+                    result = "未执行：" + guard.reason
+                elif steering is not None and steering.pending():
+                    result = "未执行：用户已补充要求，请根据新要求重新判断。"
+                elif guard and guard.previous(call) is not None:
+                    result = "恢复时复用已完成的操作，未重复执行。此前结果：" + guard.previous(call)
+                elif self.live_progress and call.name == "update_plan":
+                    from .live_progress import parse_plan
+                    try:
+                        self.emit("live_plan", parse_plan(call.arguments))
+                        result = "已更新清单"
+                    except ValueError as exc:
+                        result = "错误：" + str(exc)
+                else:
+                    result = self._run_tool(call, steering=steering)
+                if guard and not guard.reason and not result.startswith("未执行：用户已补充要求"):
+                    warning = guard.observe(call, result)
+                    if warning:
+                        self.emit("task_notice", warning)
+                        result += "\n[执行提醒] " + warning
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": call.name,
                     "content": result,
                 })
+            if guard and guard.reason:
+                final = guard.reason
+                self.emit("task_outcome", "未全部完成")
+                break
+            take_notes()
             continue
         else:
-            final = "（达到最大步数 %d，任务可能未完成）" % self.max_steps
+            final = "（达到最大步数 %d，任务可能未完成）" % limit
             self.emit("task_outcome", "未全部完成")
 
         if stopped():
             self.emit("stopped", None)
             return ""
+        if resume_note or partial:
+            final = (partial + "\n\n" if partial else "") + (resume_note or final) + " 已保留进度，可继续执行。"
+            self.emit("task_outcome", "未全部完成")
+            self.emit("resume_available", None)
         if final:
             protocol = messages[turn_start:]
-            if not protocol or protocol[-1]["role"] == "tool":
-                protocol.append({"role": "assistant", "content": final})
+            if not protocol or protocol[-1]["role"] != "assistant":
+                protocol.append({"role": "assistant", "content": final, "reasoning_content": ""})
             self.memory.add("assistant", final, {"protocol": protocol})
         self.emit("final", final)
         return final
@@ -339,6 +495,7 @@ class Agent(object):
             raise ValueError("未收到分列的表格数据。")
         return text
 
+    @scratch.scoped
     def run_reviewed_plan(self, goal: str, approve: Callable[[str], bool],
                           cancelled: Callable[[], bool]) -> None:
         """先确认步骤和路径，再单独确认需要写入的实际内容。"""
@@ -346,7 +503,8 @@ class Agent(object):
         catalog = [json.dumps(schema["function"], ensure_ascii=False)
                    for schema in self.registry.schemas()]
         try:
-            steps = Planner(self.llm, catalog).checked_steps(goal, self.registry, self.extra_context())
+            steps = Planner(self.llm, catalog).checked_steps(
+                goal, self.registry, scratch.RULE + "\n" + self.extra_context())
         except ValueError as exc:
             self.emit("task_outcome", "失败")
             self.emit("final", "无法生成计划：%s" % exc)
@@ -426,12 +584,23 @@ class Agent(object):
         } for c in calls]
         return msg
 
-    def _run_tool(self, call: ToolCall, output_limit: Optional[int] = None) -> str:
+    def _run_tool(self, call: ToolCall, output_limit: Optional[int] = None, steering=None) -> str:
         tool = self.registry.get(call.name)
         if tool is None:
             out = "错误：不存在工具 '%s'。可用: %s" % (call.name, ", ".join(self.registry.names()))
             self.emit("tool_result", {"name": call.name, "output": out})
             return out
+        if tool.source == "builtin" and call.name in ("read_file", "write_file", "list_dir", "create_document"):
+            path = call.arguments.get("path")
+            if isinstance(path, str) and re.match(r"^%MINIAGENT_TMP%([/\\]|$)", path):
+                try:
+                    folder = scratch.directory()
+                    target = os.path.abspath(folder + path[len("%MINIAGENT_TMP%"):])
+                    if not scratch.contains(target):
+                        raise ValueError("临时路径超出本轮目录")
+                    call = ToolCall(call.name, dict(call.arguments, path=target), call.id)
+                except (OSError, ValueError, TypeError) as exc:
+                    return "错误：无法使用临时目录：%s" % exc
         need_confirm = (tool.risky or call.name in self.confirm_tools) and not self.auto_confirm
         if self.permission_check:
             need_confirm = self.permission_check(tool, call.arguments, need_confirm)
@@ -448,6 +617,10 @@ class Agent(object):
                 out = "错误：无法确认权限，已拒绝执行。"
                 self.emit("tool_result", {"name": call.name, "output": out})
                 return out
+        if steering is not None and steering.pending():
+            out = "用户取消了这次调用，已补充新要求。"
+            self.emit("tool_result", {"name": call.name, "output": out})
+            return out
         started = time.time()
         from .changes import capture
         try:

@@ -159,8 +159,9 @@ class SkillPanel:
         self.menu(parent, options)
 
     def remove(self, item):
+        hint = "移除后将恢复内置版本。" if item.name in self.lib.overrides else ""
         if not self.personal(item) or not messagebox.askyesno(
-                "移除技能", "将 %s 移到个人技能归档目录？" % item.name, parent=self.win):
+                "移除技能", "将 %s 移到个人技能归档目录？%s" % (item.name, hint), parent=self.win):
             return
         import uuid
         source = Path(item.path)
@@ -183,7 +184,12 @@ class SkillPanel:
         path = filedialog.askdirectory(parent=self.win) if directory else filedialog.askopenfilename(
             parent=self.win, filetypes=[("技能文件", "*.zip *.md *.markdown")])
         if path and messagebox.askyesno("导入并启用", "技能可以引导助手调用工具。请只导入可信来源。\n" + path, parent=self.win):
-            self.installed(self.lib.install(path))
+            def confirm(name, personal):
+                hint = "原个人版本将归档，可手动恢复。" if personal else "保留内置版本，优先使用新导入的个人版本。"
+                return messagebox.askokcancel("更新同名技能", "更新「%s」？\n%s" % (name, hint), parent=self.win)
+            name = self.lib.install(path, confirm)
+            if name:
+                self.installed(name)
 
     def switch(self, parent, item, detail=False):
         def toggle():
@@ -285,14 +291,15 @@ class SkillPanel:
         line = row(self.rows, pady=7)
         self.switch(line, item)
         self.more(line, item)
-        badge = label(line, "个人" if self.personal(item) else "内置")
+        badge = label(line, "个人优先" if item.name in self.lib.overrides else
+                      "个人" if self.personal(item) else "内置")
         badge.config(bg=ui.FIELD_BG, padx=7, pady=2)
         badge.pack(side="right", padx=6)
         info = tk.Frame(line, bg=ui.CARD, cursor="hand2", takefocus=True)
         info.pack(side="left", fill="x", expand=True)
         name = "技能创建助手" if item.name == CREATOR else item.name
         if item.name in self.app.rt.memory.chosen:
-            name += "   ·   当前会话"
+            name += "   ·   待发送"
         title = label(info, name, ui.FONT_SMALL_BOLD, ui.INK)
         title.pack(fill="x")
         description = " ".join(item.description.split())
@@ -345,7 +352,7 @@ class SkillPanel:
             self.sync()
             self.detail(item)
         if self.lib.get(item.name):
-            title = "从当前会话移除" if item.name in chosen else "在当前会话使用"
+            title = "从输入框移除" if item.name in chosen else "添加到下一条消息"
             ui.settings_button(actions, title, select, True).pack(side="right")
         else:
             label(actions, "启用后可在会话中使用").pack(side="right")

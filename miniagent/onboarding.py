@@ -53,9 +53,14 @@ EXAMPLES: List[Dict[str, str]] = [
 # ── 工具名 → 人话 ────────────────────────────────────────────
 # 值：(动作名, 模板)。模板里的 {x} 会替换成从参数里挑出的关键信息。
 TOOL_FRIENDLY: Dict[str, Tuple[str, str]] = {
+    "ask_user_question": ("请你选择", "正在等待你回答问题"),
+    "update_config": ("处理设置", "正在处理应用设置"),
+    "skill_reference": ("查看技能资料", "正在查看技能资料 {x}"),
+    "update_plan": ("更新清单", "正在更新任务清单"),
     "read_file":     ("读取文件", "正在读取文件 {x}"),
     "create_document": ("新建文档", "正在新建文档 {x}"),
     "write_file":    ("写入文件", "正在写入文件 {x}"),
+    "delete_temp_files": ("清理临时文件", "正在清理临时文件"),
     "list_dir":      ("查看文件夹", "正在查看文件夹 {x}"),
     "search_files":  ("查找文件", "正在查找文件 {x}"),
     "grep_text":     ("搜索内容", "正在搜索内容 {x}"),
@@ -107,6 +112,8 @@ def friendly_tool(name: str, arguments: Any = None) -> str:
 # ── 技术报错 → 人话 + 下一步 ─────────────────────────────────
 # 三条横线之后不要写 match 关键字：tests/py38_compat.py 有个宽松正则会误伤。
 ERROR_RULES: List[Tuple[Any, str, str, str]] = [
+    (re.compile(r"内容过滤|content_filter", re.I), "模型服务触发内容过滤",
+     "服务端停止了这次生成，未自动重试。", "filter"),
     (re.compile(r"401|403|unauthorized|invalid.*api.?key|incorrect.?api.?key|authentication", re.I),
      "API Key 不对，或者还没填",
      "打开设置检查一下 Key。如果是复制来的，注意别带上多余的空格或引号。",

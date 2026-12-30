@@ -53,6 +53,15 @@ class LLMError(Exception):
     pass
 
 
+class OutputLimit(LLMError):
+    """仅在服务端明确报告长度上限时保留正文，永不传递半截工具参数。"""
+    def __init__(self, text="", reasoning=None, has_tools=False):
+        super().__init__("模型回复被截断，已达到单次输出上限")
+        self.text = text if isinstance(text, str) else ""
+        self.reasoning = reasoning
+        self.has_tools = has_tools
+
+
 class BaseLLM(object):
     name = "base"
 
@@ -80,6 +89,33 @@ class BaseLLM(object):
         except Exception:
             return False
         return host == "deepseek.com" or host.endswith(".deepseek.com")
+
+    def _output_limit(self, messages, tools, anthropic=False):
+        manual = int(self.cfg.get("max_tokens") or 0)
+        if manual > 0:
+            return manual
+        from .context import capacity, estimate
+        model = str(self.model).lower()
+        window = capacity(self.cfg)
+        # 兼容网关可能给同名模型设置不同额度，交给网关决定。
+        if anthropic:
+            # Messages 接口必须传额度。未知型号保守回退。
+            maximum = 4096
+            if urllib.parse.urlsplit(self.base).hostname == "api.anthropic.com":
+                if model.startswith(("claude-haiku-4-5", "claude-sonnet-4-6")):
+                    maximum, window = 64000, window or 200000
+                elif model.startswith(("claude-opus-4-6", "claude-opus-4-7", "claude-opus-5-6",
+                                       "claude-sonnet-5-6", "claude-haiku-5-5")):
+                    maximum, window = 128000, window or 1000000
+        elif self._direct_host(self.base) and model in ("deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"):
+            maximum = 384 * 1024
+        else:
+            return None
+        # 输入和输出共享窗口，给消息格式及本地估算误差留出余量。
+        if window:
+            remaining = window - sum(estimate(m) for m in messages) - estimate(tools)
+            maximum = min(maximum, max(1, int(remaining * 0.9)))
+        return maximum
 
     def _open(self, req: urllib.request.Request, url: str, ctx: Any):
         if self._direct_host(url):
@@ -153,7 +189,7 @@ class OpenAICompatLLM(BaseLLM):
         return h
 
     def chat(self, messages, tools=None, stream=False, on_delta=None, on_reasoning=None,
-             title: bool = False) -> LLMResponse:
+             title: bool = False, concise_retry=False) -> LLMResponse:
         if not self.base:
             raise LLMError("未配置 api_base")
         payload: Dict[str, Any] = {
@@ -162,7 +198,7 @@ class OpenAICompatLLM(BaseLLM):
             "temperature": float(self.cfg.get("temperature", 0.3)),
             "stream": bool(stream),
         }
-        mt = self.cfg.get("max_tokens")
+        mt = self._output_limit(messages, tools)
         if mt:
             payload["max_tokens"] = int(mt)
         # DeepSeek 官方取值：reasoning_effort = none(关闭) / low / high / max；
@@ -170,6 +206,9 @@ class OpenAICompatLLM(BaseLLM):
         effort = str(self.cfg.get("reasoning_effort", "") or "").strip().lower()
         if effort == "off":
             effort = "none"
+        if concise_retry and self._direct_host(self.base) and effort in ("", "high", "max"):
+            # 只调整本次补救请求，给正文留空间，不改用户设置和输出额度。
+            effort = "low"
         try:
             host = (urllib.parse.urlsplit(self.base).hostname or "").lower()
         except Exception:
@@ -269,8 +308,10 @@ class OpenAICompatLLM(BaseLLM):
         if not done and not finish:
             raise LLMError("连接中断，模型回复不完整，请重试")
         meter.finish(usage)
-        if finish in ("length", "content_filter"):
-            raise LLMError("模型回复被截断，请缩小任务范围后重试")
+        if finish == "length":
+            raise OutputLimit("".join(content_parts), "".join(reasoning), bool(calls))
+        if finish == "content_filter":
+            raise LLMError("模型服务触发内容过滤，已停止生成")
         tool_calls = []
         for idx in sorted(calls.keys()):
             slot = calls[idx]
@@ -291,9 +332,11 @@ class OpenAICompatLLM(BaseLLM):
         choices = body.get("choices") or []
         if not choices:
             raise LLMError("响应中没有 choices: %s" % truncate(body, 300))
-        if choices[0].get("finish_reason") in ("length", "content_filter"):
-            raise LLMError("模型回复被截断，请缩小任务范围后重试")
         msg = choices[0].get("message") or {}
+        if choices[0].get("finish_reason") == "length":
+            raise OutputLimit(msg.get("content"), msg.get("reasoning_content"), bool(msg.get("tool_calls")))
+        if choices[0].get("finish_reason") == "content_filter":
+            raise LLMError("模型服务触发内容过滤，已停止生成")
         calls = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
@@ -493,7 +536,7 @@ class AnthropicLLM(BaseLLM):
         system_text, anth_messages = self._convert_messages(messages)
         payload: Dict[str, Any] = {
             "model": self.model,
-            "max_tokens": int(self.cfg.get("max_tokens") or 4096),
+            "max_tokens": self._output_limit(messages, tools, anthropic=True),
             "messages": anth_messages,
             "temperature": float(self.cfg.get("temperature", 0.3)),
             "stream": bool(stream),
@@ -624,7 +667,7 @@ class AnthropicLLM(BaseLLM):
             raise LLMError("连接中断，模型回复不完整，请重试")
         meter.finish(self._usage_to_openai(usage))
         if stop_reason == "max_tokens":
-            raise LLMError("模型回复被截断，请缩小任务范围后重试")
+            raise OutputLimit("".join(content_parts), "".join(reasoning), bool(calls))
         tool_calls: List[ToolCall] = []
         for idx in sorted(calls.keys()):
             slot = calls[idx]
@@ -653,7 +696,9 @@ class AnthropicLLM(BaseLLM):
             raise LLMError("模型服务返回错误：%s" % truncate(str(err), 300))
         stop_reason = str(body.get("stop_reason") or "")
         if stop_reason == "max_tokens":
-            raise LLMError("模型回复被截断，请缩小任务范围后重试")
+            blocks = [b for b in body.get("content") or [] if isinstance(b, dict)]
+            raise OutputLimit("".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text"),
+                              has_tools=any(b.get("type") == "tool_use" for b in blocks))
         texts: List[str] = []
         calls: List[ToolCall] = []
         for block in body.get("content") or []:
@@ -718,6 +763,8 @@ class OllamaLLM(BaseLLM):
             "stream": bool(stream),
             "options": {"temperature": float(self.cfg.get("temperature", 0.3))},
         }
+        if self.cfg.get("max_tokens"):
+            payload["options"]["num_predict"] = int(self.cfg.get("max_tokens"))
         if tools:
             payload["tools"] = [_to_ollama_tool(t) for t in tools]
         url = self.base + "/api/chat"
@@ -767,6 +814,8 @@ class OllamaLLM(BaseLLM):
                     calls.append(ToolCall(fn.get("name", ""), args or {}))
                 if chunk.get("done"):
                     meter.finish(chunk)
+                    if chunk.get("done_reason") == "length":
+                        raise OutputLimit("".join(parts), "".join(thinking), bool(calls))
                     break
         finally:
             try:
@@ -779,6 +828,8 @@ class OllamaLLM(BaseLLM):
     @staticmethod
     def _parse(body: Dict[str, Any]) -> LLMResponse:
         msg = body.get("message") or {}
+        if body.get("done_reason") == "length":
+            raise OutputLimit(msg.get("content"), msg.get("thinking"), bool(msg.get("tool_calls")))
         calls = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}

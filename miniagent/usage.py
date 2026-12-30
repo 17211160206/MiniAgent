@@ -4,6 +4,16 @@ from contextvars import ContextVar
 from time import monotonic
 
 _target = ContextVar("usage_target", default=None)
+_bill = ContextVar("task_bill", default=None)
+
+
+@contextmanager
+def bill_to(callback):
+    token = _bill.set(callback)
+    try:
+        yield
+    finally:
+        _bill.reset(token)
 
 
 @contextmanager
@@ -32,9 +42,9 @@ class RequestMeter:
             self.first = monotonic() - self.start
 
     def finish(self, data):
-        if not self.target:
+        charge = _bill.get()
+        if not self.target and not charge:
             return
-        events, sid = self.target
         elapsed = monotonic() - self.start
         data = data if isinstance(data, dict) else {}
         details = data.get("prompt_tokens_details")
@@ -48,6 +58,11 @@ class RequestMeter:
         if prompt is None or (hit is not None and hit > prompt):
             hit = None
         output = count(data.get("completion_tokens", data.get("eval_count")))
+        if charge:
+            charge(prompt, hit, output)
+        if not self.target:
+            return
+        events, sid = self.target
         events.put(("model_usage", (sid, dict(prompt=prompt, output=output, hit=hit,
                                               elapsed=elapsed, first=self.first))))
 

@@ -53,7 +53,7 @@ class FeatureTests(unittest.TestCase):
         app.root.update()
         title = next(w for w in widgets(panel.rows) if isinstance(w, d.tk.Label) and w["text"] == "daily-report")
         title.event_generate("<Button-1>")
-        click(panel.frame, "在当前会话使用")
+        click(panel.frame, "添加到下一条消息")
         self.assertIn("daily-report", app.rt.memory.chosen)
         app.rt.agent.llm = MockLLM({}, [LLMResponse("收到")])
         app.rt.agent.chat("整理")
@@ -76,6 +76,67 @@ class FeatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lib.install(path)
 
+    def test_skill_directory_outside_workspace_is_read_only(self):
+        app = self.make_app()
+        lib = app.rt.skills
+        root = lib.user_dir / "container-packing"
+        root.mkdir(parents=True)
+        entry = root / "SKILL.md"
+        entry.write_text(TEXT.replace("daily-report", "container-packing"), encoding="utf8")
+        lib.load()
+        run = app.rt.registry.execute
+        name = root.name
+        self.assertIn("无需再列目录", lib.instructions(name))
+        self.assertEqual(run("list_dir", dict(path=str(root))), "SKILL.md")
+        self.assertEqual(run("skill_reference", dict(name=name)), "SKILL.md")
+        folder = root / "references"
+        folder.mkdir()
+        ref = folder / "规则.md"
+        ref.write_text("资料", encoding="utf8")
+        self.assertIn("references", lib.instructions(name))
+        self.assertIn("references/规则.md", run("list_dir", dict(path=str(root), recursive=True)))
+        self.assertIn("资料", run("read_file", dict(path=str(ref))))
+        self.assertIn("拒绝", run("write_file", dict(path=str(ref), content="覆盖")))
+        self.assertIn("拒绝", run("list_dir", dict(path=str(root.parent))))
+        self.assertIn("错误", run("skill_reference", dict(name=name, path="../")))
+        self.assertIn("拒绝", run("list_dir", dict(path=str(self.b))))
+        with patch("miniagent.skills._linked", side_effect=lambda p: p == folder):
+            self.assertIn("拒绝", run("read_file", dict(path=str(ref))))
+            self.assertNotIn("规则.md", run("list_dir", dict(path=str(root), recursive=True)))
+        lib.toggle(name)
+        self.assertIn("拒绝", run("list_dir", dict(path=str(root))))
+        self.assertIn("拒绝", run("read_file", dict(path=str(ref))))
+
+    def test_duplicate_skill_update_and_restore(self):
+        app = self.make_app()
+        lib = app.rt.skills
+        source = self.base / "import"
+        source.mkdir()
+        Path(lib.directory).mkdir(exist_ok=True, parents=True)
+        package = Path(lib.directory) / "daily-report"
+        package.mkdir()
+        (package / "SKILL.md").write_text(TEXT, encoding="utf8")
+        (source / "SKILL.md").write_text(TEXT, encoding="utf8")
+        lib.load()
+        self.assertEqual(lib.install(source), "daily-report")
+        self.assertFalse(lib.overrides)
+        ref = source / "ref.txt"
+        ref.write_text("v1", encoding="utf8")
+        self.assertIsNone(lib.install(source, lambda name, personal: False))
+        self.assertFalse(lib.overrides)
+        lib.install(source, lambda name, personal: not personal)
+        self.assertIn("daily-report", lib.overrides)
+        self.assertFalse(lib.errors)
+        self.assertEqual(lib.names().count("daily-report"), 1)
+        ref.write_text("v2", encoding="utf8")
+        lib.install(source, lambda name, personal: personal)
+        self.assertEqual((lib.user_dir / "daily-report" / "ref.txt").read_text("utf8"), "v2")
+        self.assertEqual(next((self.base / "skills-archive").rglob("ref.txt")).read_text("utf8"), "v1")
+        panel = app.open_skills().skill_panel
+        with patch("tkinter.messagebox.askyesno", return_value=True):
+            panel.remove(lib.get("daily-report"))
+        self.assertEqual(Path(lib.get("daily-report").path).parent, package)
+
     def test_settings_navigation(self):
         app = self.make_app()
         app.input.insert("1.0", "/skills")
@@ -93,6 +154,15 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(win.active_page, "skills")
         self.assertEqual(win.model_var.get(), "unsaved-model")
         self.assertEqual(len(win.pages), 3)
+        win.nav["limits"].invoke()
+        self.assertEqual(win.active_page, "limits")
+        entry = next(w for w in widgets(win.pages["limits"]) if isinstance(w, d.ttk.Entry))
+        self.assertEqual(entry.get(), "0")
+        entry.delete(0, "end")
+        entry.insert(0, "50")
+        with patch.object(d.messagebox, "showinfo"):
+            click(win.pages["limits"], "保存设置")
+        self.assertEqual(d.Config.load(app.rt.config_path).get("task_limits")["rounds"], 50)
         click(win, "  关闭设置")
         self.assertIsNone(app.wizard)
         self.assertNotEqual(app.rt.cfg.get("model"), "unsaved-model")
@@ -245,7 +315,8 @@ class FeatureTests(unittest.TestCase):
         menu.accept()
         app.root.update()
         chip = menu.chips["daily-report"]
-        self.assertEqual(field.index(chip), "1.4")
+        self.assertIs(chip.master, menu.strip)
+        self.assertFalse(field.window_names())
         self.assertEqual(field.get("1.0", "end-1c"), "请整理 资料")
         click(chip, "×")
         app.root.update()
@@ -253,22 +324,33 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(field.get("1.0", "end-1c"), "请整理 资料")
         menu.choose("daily-report")
         app.root.update()
-        field.delete(field.index(menu.chips["daily-report"]))
+        field.delete("1.0", "end")
+        menu._backspace(None)
         app.root.update()
         self.assertFalse(app.rt.memory.chosen)
         self.assertFalse(menu.chips)
 
-    def test_selection_survives_clear_and_reload(self):
+    def test_skill_consumed_only_on_successful_send(self):
         app = self.make_app()
         skill_panel.save(app.rt.skills, TEXT)
-        app.input.insert("end", "/skill:daily-report")
+        app.slash_menu.choose("daily-report")
         app.root.update()
-        app.slash_menu.accept()
-        self.assertEqual(d.db.session_skills(app.current_sid), ["daily-report"])
-        app.skill_choices.clear()
-        app.clear_chat()
-        app.root.update()
-        self.assertEqual(app.rt.memory.chosen, ["daily-report"])
+        self.assertEqual(app.slash_menu.strip.winfo_manager(), "pack")
+        app.input.insert("1.0", "整理")
+        with patch.object(d.db, "add_message", side_effect=OSError("disk")), patch.object(d.messagebox, "showerror"):
+            app.send()
+        self.assertTrue(app.slash_menu.chips)
+        llm = app.rt.agent.llm = MockLLM({}, [LLMResponse("好"), LLMResponse("好的")])
+        app.send()
+        self.assertFalse(app.slash_menu.chips)
+        self.assertTrue(pump_until(app, lambda: not app.busy))
+        self.assertIn("按完成", llm.seen_messages[0]["content"])
+        self.assertFalse(d.db.session_skills(app.current_sid))
+        self.assertEqual(d.db.recent_messages(app.current_sid, 2)[0]["skills"], ["daily-report"])
+        app._show_page(0)
+        app.send("下一条")
+        self.assertTrue(pump_until(app, lambda: not app.busy))
+        self.assertNotIn("按完成", llm.seen_messages[0]["content"])
 
     def test_inline_context(self):
         app = self.make_app()
@@ -361,7 +443,7 @@ class FeatureTests(unittest.TestCase):
         self.assertFalse(context_panel.compact_now(app))
         self.assertTrue(app.rt.memory.summary)
         self.assertEqual(len(app.rt.memory.history()), 2)
-        d.db.clear_messages(sid)
+        d.db.delete_session(sid)
         self.assertEqual(d.db.active_context(sid, 40), ("", []))
 
     def test_proposal_covers_all_uncompacted_rows(self):
@@ -411,5 +493,5 @@ class FeatureTests(unittest.TestCase):
             context_panel.start_auto_compact(app, lambda: called.append(1))
             self.assertTrue(pump_until(app, lambda: bool(called) and not app.busy))
         app.rt.cfg.set("context_window", 0)
-        d.db.clear_messages(sid)
+        d.db.delete_session(sid)
         self.assertEqual(d.db.active_context(sid, 40), ("", []))

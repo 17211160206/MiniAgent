@@ -32,11 +32,13 @@ class ModelMenu(object):
         self._icon = ui_theme.icon_image("sparkle", ui_theme.BLUE, 14)
 
         self.wrap = tk.Frame(parent, bg=ui_theme.CARD)
+        self.wrap._round_internal = True
         self.btn = tk.Button(self.wrap, text="", image=self._icon, compound="left",
                              font=ui_theme.FONT_SMALL_BOLD, relief="flat", bd=0, highlightthickness=0,
                              cursor="hand2", padx=10, pady=4, command=self.toggle,
                              bg=ui_theme.FIELD_BG, fg=ui_theme.INK, activebackground=ui_theme.BLUE_BG, activeforeground=ui_theme.INK)
         self.btn.pack(fill="both", expand=True)
+        ui_theme.roundify(self.btn, radius="pill", outline=None)
         for w in (self.wrap, self.btn):
             w.bind("<Enter>", lambda e: self.btn.configure(bg=ui_theme.BLUE_BG))
             w.bind("<Leave>", lambda e: self.btn.configure(bg=ui_theme.FIELD_BG))
@@ -140,11 +142,14 @@ class ModelMenu(object):
         ic_lbl = tk.Label(sbox, image=search_img, bg=ui_theme.CARD)
         ic_lbl.image = search_img
         ic_lbl.pack(side="left", padx=(0, 6))
-        entry = tk.Entry(sbox, textvariable=self._search_var, font=ui_theme.FONT_SMALL, bg=ui_theme.CARD, fg=ui_theme.INK,
+        ebox = tk.Frame(sbox, bg=ui_theme.FIELD_BG)
+        ebox.pack(side="left", fill="x", expand=True)
+        entry = tk.Entry(ebox, textvariable=self._search_var, font=ui_theme.FONT_SMALL, bg=ui_theme.FIELD_BG, fg=ui_theme.INK,
                          insertbackground=ui_theme.BLUE, relief="flat", bd=0, highlightthickness=0)
-        entry.pack(side="left", fill="x", expand=True)
+        entry.pack(fill="both", expand=True, padx=8, pady=4)
         entry.bind("<Return>", self._pick_first_search)
         entry.bind("<Escape>", lambda e: self.close())
+        ui_theme.roundify(ebox, radius=8, outline=None, outer_bg=ui_theme.CARD)
         self._search_entry = entry
         self._ph_active = [True]
         self._search_var.set("搜索模型")
@@ -182,6 +187,7 @@ class ModelMenu(object):
             self._prov_row._val_lbl.configure(text=(pname[:14] + "…") if len(pname) > 15 else pname)
         e_map = {"low": "低", "high": "高", "max": "最强", "none": "关"}
         self._effort_row._val_lbl.configure(text=e_map.get(self._effort_code(), "高"))
+        ui_theme.auto_round(pop)
         self._position_pop()
         pop.bind("<Destroy>", self._on_pop_destroy, add="+")
         ui_theme._watch_popup(self.app.root, self)
@@ -244,6 +250,7 @@ class ModelMenu(object):
             w.bind("<Button-1>", lambda e: cmd())
             w.bind("<Enter>", enter)
             w.bind("<Leave>", leave)
+        ui_theme.roundify(row, radius=8)
         row._val_lbl = val
         return row
 
@@ -317,6 +324,7 @@ class ModelMenu(object):
             w.bind("<Button-1>", lambda e, i=m.get("id"): self._choose_model(i))
             w.bind("<Enter>", lambda e, ws=widgets: [x.configure(bg=ui_theme.FIELD_BG) for x in ws])
             w.bind("<Leave>", lambda e, ws=widgets: [x.configure(bg=ui_theme.CARD) for x in ws])
+        ui_theme.roundify(row, radius=8)
 
     def _position_pop(self):
         if self.pop is None:
@@ -392,6 +400,7 @@ class ModelMenu(object):
             w.bind("<Enter>", lambda e, ws=(row, lbl, chk): [x.configure(bg=ui_theme.FIELD_BG) for x in ws])
             w.bind("<Leave>", lambda e, ws=(row, lbl, chk): [x.configure(bg=ui_theme.CARD) for x in ws])
             w.bind("<Button-1>", lambda e: cmd())
+        ui_theme.roundify(row, radius=8)
 
     def _position_flyout(self, anchor: Any):
         fly = self.flyout
@@ -507,6 +516,7 @@ class PlusMenu(object):
         for icon_kind, title, hint, cmd in items:
             self._row(inner, icon_kind, title, hint, cmd)
 
+        ui_theme.auto_round(pop)
         pop.update_idletasks()
         pw = max(292, pop.winfo_reqwidth())
         ph = pop.winfo_reqheight()
@@ -546,6 +556,7 @@ class PlusMenu(object):
             w.bind("<Button-1>", run)
             w.bind("<Enter>", lambda e, ws=widgets: [x.configure(bg=ui_theme.FIELD_BG) for x in ws])
             w.bind("<Leave>", lambda e, ws=widgets: [x.configure(bg=ui_theme.CARD) for x in ws])
+        ui_theme.roundify(row, radius=8)
 
     def _toggle_plan(self):
         self.app.plan_mode.set(not self.app.plan_mode.get())

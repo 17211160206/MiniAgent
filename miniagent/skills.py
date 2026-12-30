@@ -21,6 +21,12 @@ from .tools import tool
 from .util import LOG, read_text
 
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.S)
+TEXT_RESOURCES = (".md", ".markdown", ".txt", ".csv", ".json", ".yaml", ".yml", ".py")
+
+
+def _linked(path):
+    # 老版 Windows Python 的 resolve 不能可靠识别目录联接。
+    return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 1024)
 
 
 class Skill(object):
@@ -41,9 +47,11 @@ class Skills(object):
         self.disabled = set()
         self.errors = []
         self._skills: Dict[str, Skill] = {}
+        self.overrides = set()
 
     def load(self) -> int:
         self._skills = {}
+        self.overrides.clear()
         if not self.home and not os.path.isdir(self.directory):
             LOG.info("技能目录不存在: %s", self.directory)
             return 0
@@ -81,8 +89,18 @@ class Skills(object):
             path = str(entry)
             try:
                 skill = parse_skill(read_text(path), path)
-                if skill.name in self._skills:
-                    raise ValueError("技能重名 " + skill.name)
+                previous = self._skills.get(skill.name)
+                if previous:
+                    if Path(previous.path) == entry:
+                        continue
+                    if Path(root) == self.user_dir and self.user_dir not in Path(previous.path).parents:
+                        # 用户版本优先，整包切换，不混用两份技能的资源。
+                        self.overrides.add(skill.name)
+                    elif previous.body == skill.body and previous.description == skill.description:
+                        continue
+                    else:
+                        self.errors.append("同一目录存在多个版本，已使用 %s，忽略 %s" % (previous.path, path))
+                        continue
                 self._skills[skill.name] = skill
             except Exception as exc:
                 self.errors.append("%s · %s" % (path, exc))
@@ -90,12 +108,52 @@ class Skills(object):
         LOG.info("已加载 %d 个技能", len(self._skills))
         return len(self._skills)
 
+    def resource(self, path, name=None):
+        """只开放已启用、独占子目录的技能包，不开放整个技能库。"""
+        target = Path(os.path.abspath(path))
+        for key in ([name] if name else self.names()):
+            skill = self.get(key)
+            if not skill:
+                continue
+            entry = Path(skill.path)
+            base = entry.parent
+            if entry.name.lower() != "skill.md" or base in (Path(self.directory), self.user_dir):
+                continue
+            try:
+                parts = target.relative_to(base).parts
+            except ValueError:
+                continue
+            try:
+                if _linked(base) or _linked(entry):
+                    return None
+                current = base
+                for part in parts:
+                    current = current / part
+                    if (":" in part or part.endswith((" ", ".")) or current.is_reserved()
+                            or _linked(current)):
+                        return None
+                if current.is_dir() or (current.is_file() and current.suffix.lower() in TEXT_RESOURCES):
+                    return current
+            except OSError:
+                return None
+        return None
+
     def instructions(self, name):
         skill = self.get(name)
         if not skill:
             return ""
-        return "# 技能: %s\n资源目录: %s（用 skill_reference 按包内相对路径读取文本资料）\n%s" % (
-            name, os.path.dirname(skill.path), skill.body)
+        base = Path(skill.path).parent
+        info = "正文已完整加载，无需再列目录或读取 SKILL.md。"
+        if self.resource(base, name):
+            try:
+                extras = sorted(p.name for p in base.iterdir() if p.name.lower() != "skill.md")
+                if extras:
+                    info = ("资源目录: %s，包含 %s。用 skill_reference(name=%s, path=包内相对路径)"
+                            "查看目录或读取文本。输出文件保存到工作目录。" %
+                            (base, "、".join(extras[:30]), name))
+            except OSError:
+                info = "使用 skill_reference 查看包内资料。"
+        return "# 技能: %s\n%s\n%s" % (name, info, skill.body)
 
     def toggle(self, name):
         self.state.parent.mkdir(parents=True, exist_ok=True)
@@ -105,9 +163,11 @@ class Skills(object):
         os.replace(str(tmp), str(self.state))
         self.disabled = updated
 
-    def install(self, source):
+    def install(self, source, confirm_update=None):
         from .skill_import import install
-        name = install(self, Path(source))
+        name = install(self, Path(source), confirm_update)
+        if name is None:
+            return None
         self.load()
         if name in self.disabled:
             self.toggle(name)
@@ -140,8 +200,8 @@ class Skills(object):
 
         registry.register_func(use_skill, source="skill")
 
-        @tool(description="读取已启用技能包的文本参考资料，例如 references/rules.md")
-        def skill_reference(name: str, path: str) -> str:
+        @tool(description="列出已启用技能包的目录（默认根目录），或读取包内文本，例如 references/rules.md")
+        def skill_reference(name: str, path: str = ".") -> str:
             """读取技能目录里的参考文件。
             :param name: 技能名称
             :param path: 包内相对路径
@@ -149,10 +209,11 @@ class Skills(object):
             skill = skills.get(name)
             if not skill or Path(skill.path).name.lower() != "skill.md":
                 return "没有可用的技能包"
-            base = Path(skill.path).resolve().parent
-            file = (base / path).resolve()
-            if base not in file.parents or file.suffix.lower() not in (".md", ".txt", ".csv", ".json"):
-                return "仅支持包内文本资料"
+            file = skills.resource(Path(skill.path).parent / path, name)
+            if not file:
+                return "错误：请指定技能包内存在的目录或文本资料"
+            if file.is_dir():
+                return "\n".join(sorted(p.name for p in file.iterdir())[:300]) or "空目录"
             with file.open(encoding="utf-8-sig") as stream:
                 return stream.read(24000)
 

@@ -124,6 +124,7 @@ class ConfirmDialog(tk.Toplevel):
         self.accept_btn = self._make_button(row, str(rec.get("accept", "允许一次") or "允许一次"),
                                             True, lambda: self._finish(True))
         self.accept_btn.pack(side="left")
+        ui_theme.auto_round(self)
 
         self.protocol("WM_DELETE_WINDOW", lambda: self._finish(False))
         self.bind("<Escape>", lambda e: self._finish(False))
@@ -309,6 +310,8 @@ class AskUserDialog(tk.Toplevel):
         ui_theme.settings_button(foot, "提交回答", self._submit, True).pack(side="right")
         ui_theme.flat_button(foot, "跳过", self._dismiss, bg=ui_theme.CARD, fg=ui_theme.MUTED, border=ui_theme.LINE,
                              hover_bg=ui_theme.FIELD_BG, font=ui_theme.FONT_SMALL, padx=14, pady=6).pack(side="right", padx=(0, 8))
+        ui_theme.auto_round(self._body)
+        ui_theme.auto_round(self._cv)
 
         self.protocol("WM_DELETE_WINDOW", self._dismiss)
         self.bind("<Escape>", lambda e: self._dismiss())

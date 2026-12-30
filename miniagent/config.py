@@ -26,7 +26,8 @@ DEFAULTS: Dict[str, Any] = {
     "temperature": 0.3,
     # DeepSeek 思考强度："" 用服务端默认（high）| low | high | max | none 关闭思考
     "reasoning_effort": "",
-    "max_tokens": 4096,
+    "max_tokens": 0,
+    "output_limit_version": 1,
     "timeout": 120,
     "stream": True,
     "fallback_text_protocol": True,  # 模型不支持 function calling 时降级为 JSON 块协议
@@ -144,6 +145,9 @@ class Config(object):
                 try:
                     data = json.loads(read_text(cand))
                     LOG.info("已加载配置: %s", cand)
+                    # 老版本保存配置时也会写入默认的 4096。新版显式设置的 4096 仍然有效。
+                    if "output_limit_version" not in data and data.get("max_tokens") == 4096:
+                        data["max_tokens"] = 0
                     return cls(data, path=cand)
                 except Exception as exc:
                     LOG.warning("配置文件 %s 解析失败(%s)，改用默认配置", cand, exc)

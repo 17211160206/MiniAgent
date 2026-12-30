@@ -1,4 +1,4 @@
-"""输入框内的命令补全。列表不抢键盘焦点，选择技能只改变本会话。"""
+"""输入框内的命令补全。技能标签属于待发送的草稿。"""
 import re
 import tkinter as tk
 from tkinter import ttk
@@ -13,8 +13,12 @@ class SlashMenu:
         self.items = []
         self.prefix = ""
         self.chips = {}
+        self.strip = tk.Frame(field.master, bg=ui.CARD)
+        self.strip.bind("<Configure>", self._layout)
+        field.bind("<BackSpace>", self._backspace, add="+")
         self.frame = tk.Frame(app.root, bg=ui.CARD, highlightthickness=1,
                               highlightbackground=ui.LINE)
+        ui.roundify(self.frame, radius=11, outline=ui.LINE)
         self.header = tk.Label(self.frame, bg=ui.FIELD_BG, fg=ui.MUTED, anchor="w",
                                padx=10, pady=5, font=("Microsoft YaHei UI", 9))
         self.header.pack(fill="x")
@@ -82,31 +86,39 @@ class SlashMenu:
         self.app.save_skill_choices()
         self.app.refresh_context()
 
+    def _backspace(self, event):
+        if self.chips and not self.input.get("1.0", "end-1c") and not self.app.busy:
+            self.remove(list(self.chips)[-1])
+            return "break"
+
+    def _layout(self, event=None):
+        width = max(200, self.strip.winfo_width())
+        x = y = 0
+        for chip in self.chips.values():
+            size = chip.winfo_reqwidth() + 8
+            if x and x + size > width:
+                y += 32
+                x = 0
+            chip.place(x=x, y=y, width=min(width, size - 8), height=26)
+            x += size
+        self.strip.configure(height=y + 26)
+
     def sync_chips(self, chosen):
-        field = self.input
         for name, chip in list(self.chips.items()):
-            if not chip.winfo_exists():
-                del self.chips[name]
-            elif name not in chosen:
-                field.delete(field.index(chip))
+            if name not in chosen:
+                chip.destroy()
                 del self.chips[name]
         for name in chosen:
             if name in self.chips:
                 continue
-            chip = tk.Frame(field, bg=ui.BLUE_BG, cursor="hand2")
             title = name if len(name) <= 30 else name[:27] + "…"
-            label = tk.Label(chip, text="/" + title, bg=ui.BLUE_BG, fg=ui.BLUE,
-                             font=("Microsoft YaHei UI", 9, "bold"), padx=6, pady=2)
-            label.pack(side="left")
-            label.bind("<Button-1>", lambda e: self.app.open_skills())
-            close = tk.Button(chip, text="×", command=lambda n=name: self.remove(n),
-                              font=("Microsoft YaHei UI", 10), relief="flat", bd=0,
-                              bg=ui.BLUE_BG, activebackground=ui.FIELD_BG, activeforeground=ui.BLUE,
-                              fg=ui.BLUE, takefocus=False, padx=4, pady=0, cursor="hand2")
-            close.pack(side="left")
+            chip = ui.skill_pill(self.strip, title, lambda n=name: self.remove(n), self.app.open_skills)
             self.chips[name] = chip
-            field.window_create("insert", window=chip, padx=2, pady=1, align="center")
-            field.see("insert")
+        if self.chips:
+            self.strip.pack(before=self.input, fill="x", padx=14, pady=(10, 0))
+            self.strip.after_idle(self._layout)
+        else:
+            self.strip.pack_forget()
 
     def remove(self, name):
         if self.app.busy:
@@ -132,14 +144,6 @@ class SlashMenu:
         if not self.input.edit_modified():
             return
         self.input.edit_modified(False)
-        # 退格、Delete 和选区删除都会销毁 Text 内嵌控件。
-        removed = [n for n, chip in self.chips.items() if not chip.winfo_exists()]
-        if removed:
-            chosen = self.app.rt.memory.chosen
-            if not self.app.busy:
-                chosen[:] = [n for n in chosen if n not in removed]
-                self.app.save_skill_choices()
-            self.app.refresh_context()
         self.update()
 
     def update(self):

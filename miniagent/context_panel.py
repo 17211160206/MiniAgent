@@ -97,6 +97,12 @@ def proposal(app, auto=False):
         protocol = json.loads(raw).get("protocol") if raw and role == "assistant" else None
         # 思考内容只计入用量。摘要输入保留工具结果摘录，不重复发送思考过程。
         if protocol:
+            from .task_limits import SUMMARY
+            for message in reversed(protocol):
+                if message.get("role") == "user":
+                    note = str(message.get("content", ""))
+                    prefix = "" if note.startswith(SUMMARY) else "用户中途补充："
+                    text = prefix + note + "\n" + text
             costs.append(sum(estimate(m.get(key)) for m in protocol
                              for key in ("content", "tool_calls", "reasoning_content")))
             excerpts = ["[工具 %s] %s" % (m.get("name", ""), _clip(m.get("content") or "", 1200))
@@ -315,6 +321,7 @@ def show_summary(app, parent):
     ui_theme.flat_button(footer, "关闭", win.destroy, bg=card, fg=ui_theme.MUTED,
                          hover_bg=ui_theme.FIELD_BG, border=ui_theme.LINE, font=("Microsoft YaHei UI", 10),
                          padx=14, pady=5).pack(side="right")
+    ui_theme.auto_round(win)
     win.protocol("WM_DELETE_WINDOW", win.destroy)
     win.update_idletasks()
     try:
@@ -394,13 +401,26 @@ def show(app, last=False):
     panel.columnconfigure(3, minsize=56)
     def draw(event):
         bar.delete("all")
-        x = 0
+        w = max(20, event.width)
+        segments = []
+        x = 4
         for i, n in enumerate(values):
-            end = x + event.width * n / max(total, used)
+            end = x + (w - 8) * n / max(total, used)
             if n:
-                bar.create_rectangle(x, 0, max(x + 1, end), 7, fill=COLORS[i], outline="",
-                                     stipple="gray50" if i == 9 else "")
+                segments.append((x, max(x + 1, end), i))
             x = end
+        if not segments:
+            return
+        bar.create_line(4, 3.5, w - 4, 3.5, width=7, capstyle="round", fill=ui_theme.FIELD_BG)
+        first_x, _, _ = segments[0]
+        last_end = segments[-1][1]
+        for idx, (x0, x1, i) in enumerate(segments):
+            bx0, bx1 = max(x0, first_x + 3), min(x1, last_end - 3)
+            if bx1 > bx0:
+                bar.create_rectangle(bx0, 0, bx1, 7, fill=COLORS[i], outline="",
+                                     stipple="gray50" if i == 9 else "")
+        bar.create_oval(first_x, 0, first_x + 7, 7, fill=COLORS[segments[0][2]], outline="")
+        bar.create_oval(last_end - 7, 0, last_end, 7, fill=COLORS[segments[-1][2]], outline="")
     bar.bind("<Configure>", draw)
     for i, n in enumerate(values):
         row = i + 2 + int(i >= 8)
@@ -428,6 +448,7 @@ def show(app, last=False):
     if app.rt.memory.summary:
         button("查看摘要", 16, lambda: show_summary(app, app.root), False)
     button("压缩上下文", 17, lambda: compact_now(app), app.busy or last, primary=True)
+    ui_theme.auto_round(win)
     win.update_idletasks()
     if app.context_popup is win:
         position(app)

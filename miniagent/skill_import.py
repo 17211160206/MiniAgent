@@ -1,12 +1,25 @@
 """先在临时目录检查技能，确认完整后再移入个人目录。"""
 import tempfile
+import uuid
+import filecmp
 import zipfile
 from pathlib import Path
 
 from .skills import parse_skill
 
 
-def install(skills, source):
+def _same(old, new):
+    if old.is_file() and new.is_file():
+        return filecmp.cmp(old, new, shallow=False)
+    if not old.is_dir() or not new.is_dir():
+        return False
+    def files(folder):
+        return {p.relative_to(folder) for p in folder.rglob("*") if p.is_file()}
+    names = files(new)
+    return names == files(old) and all(filecmp.cmp(old / p, new / p, shallow=False) for p in names)
+
+
+def install(skills, source, confirm_update=None):
     root = skills.user_dir
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=str(root.parent)) as tmp:
@@ -57,19 +70,39 @@ def install(skills, source):
             raise ValueError("每次导入一个包含 SKILL.md 的技能包")
         entry = entries[0]
         skill = parse_skill(entry.read_text("utf-8-sig"), str(entry))
-        if skill.name in skills._skills:
-            raise ValueError("已存在同名技能，请先移除旧版本")
         if entry.name.lower() == "skill.md":
             import re
             if not re.fullmatch("[a-z0-9]+(-[a-z0-9]+)*", skill.name) or len(skill.name) > 64 or Path(skill.name).is_reserved():
                 raise ValueError("请使用标准技能名（小写字母、数字和单连字符）")
             target = root / skill.name
-            if target.exists():
-                raise ValueError("技能目录已存在")
-            entry.parent.rename(target)
+            incoming = entry.parent
         else:
             target = root / entry.name
-            if target.exists():
-                raise ValueError("文件同名，请重命名后再导入")
-            entry.rename(target)
+            incoming = entry
+        previous = skills._skills.get(skill.name)
+        backup = old = None
+        if previous:
+            old = Path(previous.path)
+            if old.name.lower() == "skill.md" and old.parent not in (root, Path(skills.directory)):
+                old = old.parent
+            personal = old.parent == root
+            if _same(old, incoming):
+                return skill.name
+            if not confirm_update:
+                raise ValueError("已存在同名技能，请通过技能管理导入更新")
+            if not confirm_update(skill.name, personal):
+                return None
+        if target.exists() and target != old:
+            raise ValueError("目标路径已被其他文件占用，请重命名后再导入")
+        if old and old.parent == root:
+            # 先归档原版，再切换到已验证的新版本。安装失败时恢复原位。
+            backup = root.parent / "skills-archive" / uuid.uuid4().hex / old.name
+            backup.parent.mkdir(parents=True)
+            old.rename(backup)
+        try:
+            incoming.rename(target)
+        except OSError:
+            if backup:
+                backup.rename(old)
+            raise
         return skill.name

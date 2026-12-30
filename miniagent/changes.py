@@ -9,13 +9,13 @@ import threading
 import time
 from contextlib import contextmanager
 
-from . import db
+from . import db, scratch
 from .util import is_within
 
 _local = threading.local()
 LIMIT = 64 * 1024 * 1024
 DAYS = 7
-SKIP = {".git", ".miniagent", ".venv", "node_modules", "__pycache__"}
+SKIP = {".git", ".miniagent", ".tmp", ".venv", "node_modules", "__pycache__"}
 
 
 def _folder():
@@ -145,8 +145,12 @@ def _scan(root):
         raise exc
     for base, dirs, files in os.walk(root, onerror=fail):
         dirs[:] = [d for d in dirs if d.lower() not in SKIP and
+                   not scratch.contains(os.path.join(base, d)) and
                    not getattr(os.lstat(os.path.join(base, d)), "st_file_attributes", 0) & 1024]
         for name in files:
+            # Excel 打开工作簿时会独占同目录下的临时锁文件。
+            if name.startswith("~$") and name.lower().endswith((".xlsx", ".xls", ".xlsm", ".xlsb", ".xltx", ".xltm", ".xlt")):
+                continue
             paths.add(os.path.join(base, name))
             if len(paths) > 2000:
                 raise ValueError("目录超过 2000 个文件")
@@ -200,6 +204,9 @@ def capture(tool, args):
         yield
         return
     mid, root, warn = task
+    if not indirect and scratch.contains(os.path.join(root, args.get("path", ""))):
+        yield
+        return
     with _store(mid, True) as conn:
         try:
             if indirect:

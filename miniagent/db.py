@@ -17,8 +17,32 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 
+_HOME_OVERRIDE: Optional[str] = None
+
+
+def _data_dir(home: str) -> str:
+    full = os.path.abspath(home)
+    # 默认 rt.home 本身就是 ~/.miniagent；自定义 home 时统一收进其下 .miniagent 子目录，
+    # 避免把测试工作区的上级目录当成应用数据目录（changes._check 会跳过该目录）。
+    if os.path.basename(os.path.normpath(full)).lower() == ".miniagent":
+        return full
+    return os.path.join(full, ".miniagent")
+
+
+def set_home(home: Optional[str]) -> None:
+    """指定数据目录，供 Runtime 按自身 home 隔离（测试不会污染正式库）。"""
+    global _HOME_OVERRIDE
+    _HOME_OVERRIDE = _data_dir(home) if home else None
+
+
+def reset_home(home: str) -> None:
+    """仅当当前绑定仍是该 home 时解除绑定。"""
+    if _HOME_OVERRIDE and os.path.normcase(_HOME_OVERRIDE) == os.path.normcase(_data_dir(home)):
+        set_home(None)
+
+
 def db_path() -> str:
-    home = os.path.join(os.path.expanduser("~"), ".miniagent")
+    home = _HOME_OVERRIDE or os.path.join(os.path.expanduser("~"), ".miniagent")
     try:
         if not os.path.isdir(home):
             os.makedirs(home)
@@ -428,7 +452,7 @@ def touch_session(sid: str) -> None:
         logging.exception("数据库操作失败")
 
 
-def _remove_history(sid, delete=False):
+def delete_session(sid):
     conn = _connect()
     try:
         with conn:
@@ -437,17 +461,9 @@ def _remove_history(sid, delete=False):
             rows = conn.execute("SELECT meta FROM messages WHERE session_id=? AND role='user' AND meta IS NOT NULL", (sid,))
             ids = [fid for row in rows for fid in json.loads(row[0]).get("uploads", [])]
             conn.execute("DELETE FROM messages WHERE session_id=?", (sid,))
-            if delete:
-                conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
-            else:
-                conn.execute("UPDATE sessions SET usage_json=NULL, updated_at=? WHERE id=?", (time.time(), sid))
-        return ids
+            conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
     finally:
         conn.close()
-
-
-def delete_session(sid):
-    ids = _remove_history(sid, delete=True)
     try:
         shutil.rmtree(os.path.join(os.path.dirname(db_path()), "sessions", str(sid)),
                       ignore_errors=True)
@@ -535,9 +551,23 @@ def recent_messages(sid: str, limit: int, offset: int = 0) -> List[Dict[str, str
     """从最新一条往前取，返回时恢复成阅读顺序。"""
     conn = _connect()
     try:
-        rows = conn.execute("SELECT role, content FROM messages WHERE session_id=? "
+        rows = conn.execute("SELECT role, content, CASE WHEN role='user' OR "
+                            "instr(meta, '\"supplements\":') > 0 OR instr(meta, '\"resume_available\":') > 0 "
+                            "THEN meta END FROM messages WHERE session_id=? "
                             "ORDER BY id DESC LIMIT ? OFFSET ?", (sid, limit, offset)).fetchall()
-        return [{"role": role, "content": content} for role, content in reversed(rows)]
+        result = []
+        for role, content, raw in reversed(rows):
+            item = {"role": role, "content": content}
+            if raw:
+                key = "skills" if role == "user" else "supplements"
+                meta = json.loads(raw)
+                values = meta.get(key)
+                if meta.get("resume_available"):
+                    item["resume_available"] = True
+                if values:
+                    item[key] = values
+            result.append(item)
+        return result
     finally:
         conn.close()
 
@@ -554,10 +584,6 @@ def list_messages(sid: str) -> List[Dict[str, str]]:
     except Exception:
         logging.exception("数据库操作失败")
         return []
-
-
-def clear_messages(sid):
-    return _remove_history(sid)
 
 
 def add_trace(sid: str, kind: str, detail: str) -> None:

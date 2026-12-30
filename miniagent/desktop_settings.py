@@ -209,6 +209,7 @@ class SetupWizard(tk.Toplevel):
         self.minsize(min(width, 810) if not first_run else width, height)
         self.resizable(True, True)
 
+        ui_theme.auto_round(self)
         self.protocol("WM_DELETE_WINDOW", self._close)
         try:
             self.grab_set()
@@ -235,7 +236,8 @@ class SetupWizard(tk.Toplevel):
                  bg=rail_bg, fg=ui_theme.INK, anchor="w").pack(side="left", padx=(10, 0))
         self._nav_icon_kinds = {}
         entries = (("general", "通用", "gear"), ("appearance", "外观", "sun"),
-                   ("model", "模型服务", "chip"), ("skills", "技能管理", "sparkle"))
+                   ("model", "模型服务", "chip"), ("limits", "任务保护", "gear"),
+                   ("skills", "技能管理", "sparkle"))
         for key, title, icon_kind in entries:
             if key == "skills":
                 tk.Frame(rail, height=1, bg=ui_theme.LINE).pack(fill="x", padx=14, pady=10)
@@ -274,6 +276,8 @@ class SetupWizard(tk.Toplevel):
                 self.skill_panel = SkillPanel(self.app, page)
             elif key == "appearance":
                 self._appearance(page)
+            elif key == "limits":
+                self._limits(page)
             else:
                 self._general(page)
             self.pages[key] = page
@@ -284,6 +288,7 @@ class SetupWizard(tk.Toplevel):
             self.key_entry.configure(show="*")
             self.key_visibility.configure(text="显示")
         self.pages[key].pack(fill="both", expand=True)
+        ui_theme.auto_round(self.pages[key])
         self.active_page = key
         rail_bg = ui_theme.NAV_BG
         self._rail_bg = rail_bg
@@ -295,6 +300,8 @@ class SetupWizard(tk.Toplevel):
                              image=ui_theme.icon_image(self._nav_icon_kinds.get(name, "gear"),
                                                        ui_theme.BLUE if active else ui_theme.MUTED, 16),
                              font=ui_theme.FONT_BOLD if active else ui_theme.FONT)
+            ui_theme.roundify(button.master, radius=9, outline=None)
+            ui_theme.roundify(button, radius=9)
 
     def _theme_preview(self, parent: Any, mode: str) -> Any:
         pal = ui_theme.PALETTES[mode]
@@ -368,6 +375,40 @@ class SetupWizard(tk.Toplevel):
             for child in card.winfo_children():
                 if isinstance(child, tk.Label):
                     child.configure(bg=bg, fg=ui_theme.BLUE if selected and child.cget("text") == btn.cget("text") else ui_theme.MUTED)
+
+    def _limits(self, page):
+        from .task_limits import FIELDS, settings
+        cfg = self.app.rt.cfg
+        tk.Label(page, text="任务保护", font=ui_theme.SETTINGS_TITLE, bg=ui_theme.CARD,
+                 fg=ui_theme.INK).pack(anchor="w")
+        def hint(text):
+            tk.Label(page, text=text, bg=ui_theme.CARD, fg=ui_theme.MUTED, justify="left",
+                     wraplength=440, font=ui_theme.FONT_SMALL).pack(anchor="w", pady=8)
+        hint("普通对话每次发送单独计算。轮数和费用填 0 表示不限。\n连续失败和重复操作保护始终开启。")
+        fields = {}
+        for key, title in FIELDS:
+            row = tk.Frame(page, bg=ui_theme.CARD)
+            row.pack(fill="x", pady=4)
+            tk.Label(row, text=title, width=24, anchor="w", bg=ui_theme.CARD,
+                     fg=ui_theme.INK, font=ui_theme.FONT).pack(side="left")
+            entry = ttk.Entry(row, width=18)
+            entry.insert(0, str(cfg.get("task_limits", {}).get(key, 0)))
+            entry.pack(side="left")
+            fields[key] = entry
+        hint("单价单位为元 / 百万 Token，切换模型后请核对。缓存没有优惠时填输入单价。\n"
+             "按接口上报用量估算，每次模型返回后检查，最后一次可能超额。仅计对话模型请求，不含工具等其他费用。")
+        def save():
+            old = cfg.get("task_limits", {})
+            try:
+                cfg.set("task_limits", settings({k: e.get().strip() or "0" for k, e in fields.items()}))
+                cfg.save(self.app.rt.config_path)
+            except (ValueError, OSError) as exc:
+                cfg.set("task_limits", old)
+                messagebox.showerror("无法保存", str(exc), parent=self)
+                return
+            messagebox.showinfo("任务保护", "已保存，下次发送时生效。", parent=self)
+        ui_theme.flat_button(page, "保存设置", save, bg=ui_theme.BLUE, fg="#FFFFFF",
+                             hover_bg=ui_theme.BLUE_HOVER).pack(anchor="w", pady=6)
 
     def _general(self, page):
         tk.Label(page, text="通用", font=ui_theme.SETTINGS_TITLE, bg=ui_theme.CARD, fg=ui_theme.INK).pack(anchor="w")

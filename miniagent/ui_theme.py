@@ -5,6 +5,7 @@
 悬浮菜单和细边框输入框。运行时不依赖 PIL 或任何第三方库。
 """
 import math
+import re
 import struct
 import zlib
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -484,20 +485,313 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+_ROUND_KEEP = object()
+_ROUND_CFG_KEYS = frozenset((
+    "bg", "background", "highlightbackground", "bd", "borderwidth",
+    "highlightthickness", "padx", "pady",
+))
+
+
+def _corner_photo(radius: int, fill: str, outer_bg: str, outline: Optional[str], corner: int) -> Any:
+    """生成实色抗锯齿圆角贴角：圆外填 outer_bg，圆弧描 outline，圆内填控件底色 fill。
+
+    Win32 兄弟子窗口之间无法用 PNG 透明互相透视，所以角贴图必须全不透明，
+    抗锯齿靠 4x4 子像素的 RGB 颜色平均实现。
+    """
+    def make():
+        ss = 4
+        size = max(2, radius) * ss
+        ras = _Raster(size)
+        fill_rgb = _hex_rgb(fill)
+        outer_rgb = _hex_rgb(outer_bg)
+        line_rgb = _hex_rgb(outline) if outline and str(outline).startswith("#") else None
+        r = size / ss
+        for y in range(size):
+            dy = r - (y + 0.5) / ss
+            py = y if corner in (0, 1) else size - 1 - y
+            for x in range(size):
+                dx = r - (x + 0.5) / ss
+                dist = math.hypot(dx, dy)
+                px = x if corner in (0, 3) else size - 1 - x
+                if dist > r:
+                    col = outer_rgb
+                elif line_rgb is not None and dist >= r - 1:
+                    col = line_rgb
+                else:
+                    col = fill_rgb
+                idx = (py * size + px) * 4
+                ras.buf[idx] = col[0]
+                ras.buf[idx + 1] = col[1]
+                ras.buf[idx + 2] = col[2]
+                ras.buf[idx + 3] = 255.0
+        return tk.PhotoImage(data=_b64(ras.to_png_bytes()))
+    return _cached("rc2_%d_%s_%s_%s_%d" % (radius, fill, outer_bg, outline or "", corner), make)
+
+
+def _parent_bg(w: Any) -> str:
+    parent = getattr(w, "master", None)
+    if parent is not None:
+        try:
+            # 用基类 cget 绕过复合控件（如 FlatButton）自定义的 cget 转发。
+            value = str(tk.Widget.cget(parent, "bg") or "")
+            if value.startswith("#"):
+                return value
+        except Exception:
+            pass
+    try:
+        return str(w.cget("bg") or CARD)
+    except Exception:
+        return CARD
+
+
+def _int_opt(w: Any, opt: str, default: int = 0) -> int:
+    """安全读取像素型配置：Tkinter 有时返回 _tkinter.Tcl_Obj，直接 int() 会抛 TypeError。"""
+    try:
+        return int(w.tk.getint(w.tk.call("winfo", "pixels", w._w, str(w.cget(opt)))))
+    except Exception:
+        return default
+
+
+def _round_apply(w: Any) -> None:
+    info = getattr(w, "_round_cfg", None)
+    if not info:
+        return
+    outer = info.get("outer_bg") or _parent_bg(w)
+    try:
+        outline = str(w.cget("highlightbackground") or "") if info.get("sync_highlight") else info.get("outline")
+    except Exception:
+        outline = info.get("outline")
+    if outline and not str(outline).startswith("#"):
+        outline = None
+    info["_cur_outline"] = outline or None
+    try:
+        fill = str(w.cget("bg") or CARD)
+    except Exception:
+        fill = CARD
+    padx, pady = _int_opt(w, "padx"), _int_opt(w, "pady")
+    h = w.winfo_height() or w.winfo_reqheight() or 28
+    r_cfg = info.get("radius", 10)
+    r = max(2, (h // 2) if r_cfg == "pill" else min(int(r_cfg), max(2, h // 2)))
+    if padx > 0 and not isinstance(w, tk.Button):
+        r = max(2, min(r, padx))
+    bd, hl = _int_opt(w, "bd"), _int_opt(w, "highlightthickness")
+    is_btn = isinstance(w, tk.Button)
+    # Tk place 相对内部内容区原点定位：Frame 扣 bd+hl+padx/pady，Button 扣 bd+hl+1。补偿后贴住外框像素。
+    sx = bd + hl + (1 if is_btn else padx)
+    sy = bd + hl + (1 if is_btn else pady)
+    if outline and len(info["edges"]) < 4:
+        for _i in range(4 - len(info["edges"])):
+            e = tk.Frame(w, bd=0, highlightthickness=0, takefocus=0)
+            e._is_round_part = True
+            info["edges"].append(e)
+    if (info.get("r") != r or info.get("outer") != outer or info.get("line") != outline
+            or info.get("fill") != fill or info.get("sx") != sx or info.get("sy") != sy
+            or not info.get("placed")):
+        info.update(r=r, outer=outer, line=outline, fill=fill, sx=sx, sy=sy, placed=True)
+        places = [
+            dict(x=0 - sx, y=0 - sy, width=r, height=r),
+            dict(relx=1.0, x=-r + sx, y=0 - sy, width=r, height=r),
+            dict(relx=1.0, x=-r + sx, rely=1.0, y=-r + sy, width=r, height=r),
+            dict(x=0 - sx, rely=1.0, y=-r + sy, width=r, height=r),
+        ]
+        edge_places = [
+            dict(x=r - sx, y=0 - sy, relwidth=1.0, width=-2 * r + 2 * sx, height=1),
+            dict(x=r - sx, rely=1.0, y=-1 + sy, relwidth=1.0, width=-2 * r + 2 * sx, height=1),
+            dict(x=0 - sx, y=r - sy, width=1, relheight=1.0, height=-2 * r + 2 * sy),
+            dict(relx=1.0, x=-1 + sx, y=r - sy, width=1, relheight=1.0, height=-2 * r + 2 * sy),
+        ]
+        for i, corner in enumerate(info["corners"]):
+            try:
+                corner._img = _corner_photo(r, fill, outer, outline, i)
+                tk.Label.configure(corner, bg=outer, image=corner._img)
+                corner.place(**places[i])
+            except Exception:
+                pass
+        for i, edge in enumerate(info["edges"]):
+            try:
+                if outline and i < len(edge_places):
+                    tk.Frame.configure(edge, bg=outline)
+                    edge.place(**edge_places[i])
+                else:
+                    edge.place_forget()
+            except Exception:
+                pass
+        # 位置与图片刚更新过才置顶；无变化时避免每帧 16 次 Tcl 调用。
+        for part in info["corners"] + info["edges"]:
+            try:
+                if part.winfo_manager():
+                    part.tk.call("raise", part._w)
+            except Exception:
+                pass
+
+
+def _round_event(w: Any) -> None:
+    try:
+        _round_apply(w)
+    except Exception:
+        pass
+
+
+def roundify(w: Any, radius: Any = _ROUND_KEEP, outline: Any = _ROUND_KEEP,
+             outer_bg: Any = _ROUND_KEEP, sync_highlight: Any = _ROUND_KEEP) -> Any:
+    """给现有 Tk 控件套上抗锯齿圆角外观（四角贴实色圆角图，不改子控件排版与控件类型）。"""
+    info = getattr(w, "_round_cfg", None)
+    keys = ("radius", "outline", "outer_bg", "sync_highlight")
+    vals = (radius, outline, outer_bg, sync_highlight)
+    if info is None:
+        try:
+            has_hl = _int_opt(w, "highlightthickness") > 0
+        except Exception:
+            has_hl = False
+        info = {"radius": 10, "outline": None, "outer_bg": None, "sync_highlight": has_hl}
+        for key, val in zip(keys, vals):
+            if val is not _ROUND_KEEP:
+                info[key] = val
+        w._round_cfg = info
+        if isinstance(w, tk.Button) and info["radius"] != "pill":
+            try:
+                need_pad = int(info["radius"]) + 1
+                if _int_opt(w, "padx") < need_pad:
+                    w.configure(padx=need_pad)
+            except Exception:
+                pass
+        corners, edges = [], []
+        for _i in range(4):
+            c = tk.Label(w, bd=0, highlightthickness=0, takefocus=0, cursor="arrow")
+            c._is_round_part = True
+            corners.append(c)
+            # 只有描边才需要四条边，无边框控件少建 4 个子控件，侧栏刷新更快。
+            if info.get("outline"):
+                e = tk.Frame(w, bd=0, highlightthickness=0, takefocus=0)
+                e._is_round_part = True
+                edges.append(e)
+        info["corners"], info["edges"] = corners, edges
+        try:
+            tk.Widget.configure(w, highlightthickness=0, bd=0)
+        except Exception:
+            pass
+        orig_configure = w.configure
+
+        def configure(cnf: Any = None, **kw: Any) -> Any:
+            res = orig_configure(cnf, **kw)
+            merged = dict(cnf or {}) if isinstance(cnf, dict) else {}
+            merged.update(kw)
+            if "highlightthickness" in merged:
+                try:
+                    w.tk.call(w._w, "configure", "-highlightthickness", 0)
+                except Exception:
+                    pass
+            # 改文字颜色、命令等不影响圆角参数；尺寸变化由 <Configure> 事件处理。
+            if any(k in merged for k in _ROUND_CFG_KEYS):
+                _round_apply(w)
+            return res
+
+        w.configure = configure  # type: ignore[assignment]
+        w.config = configure  # type: ignore[assignment]
+
+        def _round_cb(event: Any) -> None:
+            _round_event(w)
+
+        def _round_idle() -> None:
+            _round_event(w)
+
+        # 鼠标进出时悬停逻辑会改 bg 走上面的 configure，无需重复绑定重绘。
+        for seq in ("<Configure>", "<Map>"):
+            w.bind(seq, _round_cb, add="+")
+        w.after_idle(_round_idle)
+    else:
+        for key, val in zip(keys, vals):
+            if val is not _ROUND_KEEP:
+                info[key] = val
+    _round_apply(w)
+    return w
+
+
+def set_round_outline(w: Any, color: Optional[str]) -> None:
+    """手动更新圆角描边颜色（替代 highlightbackground 改色）。"""
+    info = getattr(w, "_round_cfg", None)
+    if info is None:
+        return
+    info["sync_highlight"] = False
+    info["outline"] = color or None
+    _round_apply(w)
+
+
+def round_part(w: Any) -> bool:
+    return bool(getattr(w, "_is_round_part", False))
+
+
+def auto_round(root: Any) -> None:
+    """把容器内尚未圆角化的直角按钮、带 highlight 边框的卡片/输入框统一变圆角。幂等。"""
+    def visit(w: Any) -> None:
+        if round_part(w) or getattr(w, "_round_internal", False) or getattr(w, "_capsule_owner", None) is not None:
+            return
+        if isinstance(w, (tk.Button, tk.Frame, tk.Label, tk.Entry)):
+            try:
+                if isinstance(w, tk.Button):
+                    if not hasattr(w, "_switch_enabled"):
+                        if getattr(w, "_round_cfg", None) is None:
+                            roundify(w, radius=9)
+                        else:
+                            _round_apply(w)
+                elif _int_opt(w, "highlightthickness") > 0 or getattr(w, "_round_cfg", None) is not None:
+                    if getattr(w, "_round_cfg", None) is None:
+                        roundify(w, radius=11, sync_highlight=True)
+                    else:
+                        _round_apply(w)
+            except Exception:
+                pass
+        try:
+            children = w.winfo_children()
+        except Exception:
+            return
+        for child in children:
+            visit(child)
+    visit(root)
+
+
+def skill_pill(parent, label, remove=None, manage=None):
+    """用两个圆头包住文字，保留原生按钮的点击和键盘行为。"""
+    chip = tk.Frame(parent, bg=BLUE_BG)
+    for side in ("left", "right"):
+        cap = tk.Canvas(chip, width=10, height=26, borderwidth=0, highlightthickness=0,
+                        bg=CARD if remove else BG)
+        cap.pack(side=side, fill="y")
+        def draw(event=None, c=cap, left=side == "left"):
+            h = c.winfo_height()
+            c.delete("all")
+            x = 0 if left else 10 - h
+            c.create_oval(x, 0, x + h, h, outline="", fill=BLUE_BG)
+        cap.bind("<Configure>", draw)
+        cap._pill_redraw = draw
+    if remove:
+        tk.Button(chip, text="×", command=remove, font=FONT, relief="flat", bd=0,
+                  bg=BLUE_BG, activebackground=BLUE_BG, activeforeground=INK,
+                  fg=BLUE, takefocus=False, padx=4, pady=0, cursor="hand2").pack(side="right")
+    text = tk.Label(chip, text="技能 · " + label, bg=BLUE_BG, fg=BLUE, font=FONT_SMALL, bd=0,
+                    padx=3, wraplength=0 if remove else 320)
+    text.pack(side="left")
+    if manage:
+        text.configure(cursor="hand2")
+        text.bind("<Button-1>", lambda e: manage())
+    return chip
+
+
 class FlatButton(tk.Frame):
-    """外层细边框 + 内层扁平按钮，避免 Windows 默认虚线焦点框。"""
+    """圆角按钮，外层与父背景融为一体，避免 Windows 默认虚线焦点框。"""
 
     def __init__(self, parent: Any, text: str, command: Callable[[], Any],
                  bg: Optional[str] = None, fg: Any = None, hover_bg: Optional[str] = None,
                  border: Optional[str] = None, hover_border: Optional[str] = None,
                  font: Any = FONT_SMALL, padx: int = 10, pady: int = 4,
-                 active_fg: Optional[str] = None, icon: Optional[Any] = None):
+                 active_fg: Optional[str] = None, icon: Optional[Any] = None,
+                 radius: Any = 9):
         bg = bg or CARD
         fg = fg or INK
         hover_bg = hover_bg or FIELD_BG
-        has_border = bool(border)
-        tk.Frame.__init__(self, parent, bg=border or bg,
-                         padx=1 if has_border else 0, pady=1 if has_border else 0,
+        outer = _parent_bg(parent)
+        self._radius = radius
+        tk.Frame.__init__(self, parent, bg=outer, padx=0, pady=0,
                          cursor="hand2", highlightthickness=0, bd=0)
         self._bg = bg
         self._hover_bg = hover_bg
@@ -512,6 +806,8 @@ class FlatButton(tk.Frame):
         if icon is not None:
             self._btn.configure(image=icon, compound="left")
         self._btn.pack(fill="both", expand=True)
+        self._round_internal = True
+        roundify(self._btn, radius=radius, outline=border)
         for w in (self, self._btn):
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
@@ -519,15 +815,22 @@ class FlatButton(tk.Frame):
 
     def _enter(self, event: Any = None) -> None:
         if str(self._btn.cget("state")) != "disabled":
-            tk.Frame.configure(self, bg=self._hover_border or self._hover_bg or self._border or self._hover_bg)
             self._btn.configure(bg=self._hover_bg)
+            set_round_outline(self._btn, self._hover_border or self._border)
 
     def _leave(self, event: Any = None) -> None:
-        tk.Frame.configure(self, bg=self._border or self._bg)
         self._btn.configure(bg=self._bg)
+        set_round_outline(self._btn, self._border)
 
     def configure(self, cnf: Any = None, **kw: Any) -> Any:
-        return self._btn.configure(cnf, **kw)
+        merged = dict(cnf or {}) if isinstance(cnf, dict) else {}
+        merged.update(kw)
+        if "border" in merged and merged["border"] is not None:
+            self._border = merged.pop("border")
+            set_round_outline(self._btn, self._border)
+        res = self._btn.configure(merged) if merged else None
+        _round_apply(self._btn)
+        return res
 
     config = configure
 
@@ -555,6 +858,206 @@ def settings_button(parent, text, command, primary=False):
     return flat_button(parent, text, command, bg=BLUE if primary else CARD,
                        fg="#FFFFFF" if primary else INK, border=BLUE if primary else LINE,
                        hover_bg=BLUE_HOVER if primary else FIELD_BG, padx=14, pady=6)
+
+
+_SEND_SVG = (
+    "M16.5364 10.1636C16.8879 10.5151 16.8879 11.0849 16.5364 11.4364"
+    "C16.1849 11.7879 15.6151 11.7879 15.2636 11.4364L12.9 9.07281V17.1"
+    "C12.9 17.597 12.4971 18 12 18C11.503 18 11.1 17.597 11.1 17.1V9.07281"
+    "L8.73641 11.4364C8.38494 11.7879 7.81509 11.7879 7.46362 11.4364"
+    "C7.11214 11.0849 7.11214 10.5151 7.46362 10.1636L11.3636 6.2636"
+    "C11.7151 5.91211 12.2849 5.91211 12.6364 6.2636L16.5364 10.1636Z"
+)
+_STOP_SVG = (
+    "M7.78027 8.90405C7.5 9.45411 7.5 10.1742 7.5 11.6144V12.3856"
+    "C7.5 13.8258 7.5 14.5459 7.78027 15.096C8.02681 15.5798 8.42019 15.9732 8.90405 16.2197"
+    "C9.45411 16.5 10.1742 16.5 11.6144 16.5H12.3856C13.8258 16.5 14.5459 16.5 15.096 16.2197"
+    "C15.5798 15.9732 15.9732 15.5798 16.2197 15.096C16.5 14.5459 16.5 13.8258 16.5 12.3856V11.6144"
+    "C16.5 10.1742 16.5 9.45411 16.2197 8.90405C15.9732 8.42019 15.5798 8.02681 15.096 7.78027"
+    "C14.5459 7.5 13.8258 7.5 12.3856 7.5H11.6144C10.1742 7.5 9.45411 7.5 8.90405 7.78027"
+    "C8.42019 8.02681 8.02681 8.42019 7.78027 8.90405Z"
+)
+
+
+def _svg_points(d: str, scale: float, ox: float, oy: float) -> List[Tuple[float, float]]:
+    """把源码 SVG path（M/L/H/V/C/Z 绝对命令）转成多边形顶点并映射到画布坐标。"""
+    tokens = re.findall(r"[MLHVCZmlhvcz]|-?\d+(?:\.\d+)?", d)
+    pts: List[Tuple[float, float]] = []
+    i = 0
+    x = y = sx = sy = 0.0
+    cmd = ""
+    while i < len(tokens):
+        t = tokens[i]
+        if t.isalpha():
+            cmd = t
+            i += 1
+            if cmd in ("Z", "z"):
+                continue
+        if cmd == "M":
+            x, y = float(tokens[i]), float(tokens[i + 1])
+            i += 2
+            sx, sy = x, y
+            pts.append((ox + x * scale, oy + y * scale))
+            cmd = "L"
+        elif cmd == "L":
+            x, y = float(tokens[i]), float(tokens[i + 1])
+            i += 2
+            pts.append((ox + x * scale, oy + y * scale))
+        elif cmd == "V":
+            y = float(tokens[i])
+            i += 1
+            pts.append((ox + x * scale, oy + y * scale))
+        elif cmd == "H":
+            x = float(tokens[i])
+            i += 1
+            pts.append((ox + x * scale, oy + y * scale))
+        elif cmd == "C":
+            x1, y1, x2, y2, ex, ey = (float(tokens[i + k]) for k in range(6))
+            i += 6
+            bx, by = x, y
+            for step in range(1, 11):
+                u = step / 10.0
+                mu = 1.0 - u
+                px = mu ** 3 * bx + 3 * mu ** 2 * u * x1 + 3 * mu * u ** 2 * x2 + u ** 3 * ex
+                py = mu ** 3 * by + 3 * mu ** 2 * u * y1 + 3 * mu * u ** 2 * y2 + u ** 3 * ey
+                pts.append((ox + px * scale, oy + py * scale))
+            x, y = ex, ey
+        else:
+            i += 1
+    return pts
+
+
+def _mix_rgb(bg_hex: str, fg_rgb: Tuple[int, int, int], alpha: float) -> Tuple[int, int, int]:
+    br, bg_c, bb = _hex_rgb(bg_hex)
+    return tuple(int(round(br + (fg - br) * alpha)) for br, fg in zip((br, bg_c, bb), fg_rgb))
+
+
+def _composer_btn_image(kind: str, disabled: bool, hover: bool, pressed: bool,
+                        armed: bool, card_bg: str) -> Any:
+    """生成 Kimi Code 同款 32px 圆形按钮 PNG：源码色值 + scale(.92) 按压反馈。"""
+    mode = current_mode()
+    rgb_of = _hex_rgb
+    if kind == "stop":
+        danger_hex = "#f85149" if mode == MODE_DARK else "#c0392b"
+        if armed and not disabled:
+            bg_hex = ("#%02x%02x%02x" % _mix_rgb(card_bg, rgb_of(danger_hex), 0.14)
+                      if mode == MODE_DARK else "#fbeaea")
+            key = "round_btn_stop_armed_%s_%s" % (bg_hex, "p" if pressed else "n")
+
+            def make_armed():
+                ras = _Raster(32 * 4)
+                rad = 15.5 * 4 * (0.92 if pressed else 1.0)
+                ras.circle(64, 64, rad, None, rgb_of(bg_hex))
+                return tk.PhotoImage(data=_b64(ras.to_png_bytes()))
+            return _cached(key, make_armed)
+        # 正常圆底 subtle（5%），悬停变红底白方块。
+        normal_bg = _mix_rgb(card_bg, (255, 255, 255) if mode == MODE_DARK else (0, 0, 0), 0.05)
+        icon_rgb = _mix_rgb("#%02x%02x%02x" % normal_bg, rgb_of(danger_hex), 0.72)
+        if disabled:
+            bg_rgb = normal_bg
+            icon_rgb = _mix_rgb(card_bg, rgb_of(danger_hex), 0.38)
+        elif hover or pressed:
+            bg_rgb = rgb_of(danger_hex)
+            icon_rgb = (255, 255, 255)
+        else:
+            bg_rgb = normal_bg
+        svg, scale = _STOP_SVG, 28.0 / 24.0
+        key_bg, key_icon = "#%02x%02x%02x" % bg_rgb, "#%02x%02x%02x" % icon_rgb
+    else:
+        if mode == MODE_DARK:
+            normal_bg = _mix_rgb(card_bg, (255, 255, 255), 0.84)
+            hover_bg = _mix_rgb(card_bg, (255, 255, 255), 0.848)
+            normal_icon = rgb_of("#1f1f1f")
+            dis_bg = _mix_rgb(card_bg, (255, 255, 255), 0.10)
+            dis_icon = _mix_rgb(card_bg, (255, 255, 255), 0.28)
+        else:
+            normal_bg, hover_bg = rgb_of("#262626"), rgb_of("#252525")
+            normal_icon = (255, 255, 255)
+            dis_bg = _mix_rgb(card_bg, (0, 0, 0), 0.05)
+            dis_icon = _mix_rgb(card_bg, (0, 0, 0), 0.27)
+        bg_rgb = dis_bg if disabled else (hover_bg if hover else normal_bg)
+        icon_rgb = dis_icon if disabled else normal_icon
+        svg, scale = _SEND_SVG, 28.0 / 24.0
+        key_bg, key_icon = "#%02x%02x%02x" % bg_rgb, "#%02x%02x%02x" % icon_rgb
+
+    factor = 0.92 if (pressed and not disabled) else 1.0
+    key = "composer_btn_%s_%s_%s_%.2f" % (kind, key_bg, key_icon, factor)
+
+    def make():
+        ras = _Raster(32 * 4)
+        rad = 15.5 * 4 * factor
+        ras.circle(64, 64, rad, None, rgb_of(key_bg))
+        # SVG 映射到 28x28 图标区（居中偏移 2px），再整体应用缩放系数。
+        sc = scale * 4 * factor
+        origin = 64 - 12.0 * sc  # viewBox 24x24 的中心(12,12)对齐画布中心(64,64)
+        pts = _svg_points(svg, sc, origin, origin)
+        ras.polygon(pts, rgb_of(key_icon))
+        return tk.PhotoImage(data=_b64(ras.to_png_bytes()))
+    return _cached(key, make)
+
+
+class RoundActionButton(tk.Button):
+    """Kimi Code 源码风格的圆形发送/停止按钮（纯图标，悬停/按压缩小/禁用/ESC确认态）。"""
+
+    def __init__(self, parent: Any, kind: str = "send", command: Optional[Callable[[], Any]] = None):
+        self._kind = kind
+        self._armed = False
+        self._hover = False
+        self._pressed = False
+        self._round_internal = True  # 避免 auto_round 再给圆形按钮贴方角贴图
+        bg = _parent_bg(parent)
+        tk.Button.__init__(self, parent, text="", width=32, height=32,
+                           relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                           bg=bg, activebackground=bg, padx=0, pady=0, command=command)
+        for seq, cb in (("<Enter>", self._on_enter), ("<Leave>", self._on_leave),
+                        ("<ButtonPress-1>", self._on_press), ("<ButtonRelease-1>", self._on_release)):
+            self.bind(seq, cb, add="+")
+        self._update_visual()
+
+    def _on_enter(self, event: Any = None) -> None:
+        self._hover = True
+        self._update_visual()
+
+    def _on_leave(self, event: Any = None) -> None:
+        self._hover = False
+        self._pressed = False
+        self._update_visual()
+
+    def _on_press(self, event: Any = None) -> None:
+        if str(tk.Button.cget(self, "state")) != "disabled":
+            self._pressed = True
+            self._update_visual()
+
+    def _on_release(self, event: Any = None) -> None:
+        self._pressed = False
+        self._update_visual()
+
+    def set_armed(self, armed: bool) -> None:
+        if self._armed != bool(armed):
+            self._armed = bool(armed)
+            self._update_visual()
+
+    def configure(self, cnf: Any = None, **kw: Any) -> Any:
+        res = tk.Button.configure(self, cnf, **kw) if (cnf or kw) else tk.Button.configure(self)
+        self._update_visual()
+        return res
+
+    config = configure
+
+    def _update_visual(self) -> None:
+        disabled = str(tk.Button.cget(self, "state")) == "disabled"
+        card_bg = _parent_bg(self)
+        if tk.Widget.cget(self, "bg").lower() != card_bg.lower():
+            tk.Button.configure(self, bg=card_bg, activebackground=card_bg)
+        armed = bool(getattr(self, "_armed", False))
+        img = _composer_btn_image(self._kind, disabled, self._hover, self._pressed, armed, card_bg)
+        kw: Dict[str, Any] = {"image": img, "cursor": ("arrow" if disabled else "hand2")}
+        if self._kind == "stop" and armed and not disabled:
+            danger = "#f85149" if current_mode() == MODE_DARK else "#c0392b"
+            kw.update(text="ESC", compound="center", fg=danger, font=(FONT_NAME, 8, "bold"))
+        else:
+            kw.update(text="")
+        tk.Button.configure(self, **kw)
 
 
 def _switch_image(enabled: bool) -> Any:
@@ -587,8 +1090,9 @@ class BorderedField(object):
                               show=show, font=font, bg=bg, fg=INK, relief="flat",
                               bd=0, highlightthickness=0, insertbackground=BLUE)
         self.entry.pack(fill="x", expand=True, padx=10, pady=7)
-        self.entry.bind("<FocusIn>", lambda e: self.frame.configure(highlightbackground=BLUE, highlightcolor=BLUE))
-        self.entry.bind("<FocusOut>", lambda e: self.frame.configure(highlightbackground=LINE, highlightcolor=BLUE))
+        roundify(self.frame, radius=10, outline=LINE, outer_bg=_parent_bg(self.frame), sync_highlight=False)
+        self.entry.bind("<FocusIn>", lambda e: set_round_outline(self.frame, BLUE))
+        self.entry.bind("<FocusOut>", lambda e: set_round_outline(self.frame, LINE))
 
 
 def _watch_popup(root, popup):
@@ -629,9 +1133,11 @@ class CapsulePicker(object):
         self._icon_kind = icon_kind
         self._root = parent.winfo_toplevel()
         self._icon = icon_image(icon_kind, fg, 15) if icon_kind else None
-        self.wrap = tk.Frame(parent, bg=border, padx=1, pady=1, cursor="hand2",
+        outer = _parent_bg(parent)
+        self.wrap = tk.Frame(parent, bg=outer, padx=0, pady=0, cursor="hand2",
                              highlightthickness=0, bd=0)
         self.wrap._capsule_owner = self
+        self.wrap._round_internal = True
         self.btn = tk.Button(self.wrap, text="", font=font, bg=bg, fg=fg,
                              activebackground=hover_bg, activeforeground=fg,
                              relief="flat", bd=0, cursor="hand2", padx=11, pady=5,
@@ -640,6 +1146,7 @@ class CapsulePicker(object):
         self._hover_border = border
         if self._icon is not None:
             self.btn.configure(image=self._icon, compound="left")
+        roundify(self.btn, radius="pill", outline=border)
         for w in (self.wrap, self.btn):
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
@@ -647,12 +1154,12 @@ class CapsulePicker(object):
 
     def _enter(self, event: Any = None) -> None:
         if str(self.combobox.cget("state")) != "disabled":
-            self.wrap.configure(bg=BLUE)
             self.btn.configure(bg=self.hover_bg)
+            set_round_outline(self.btn, BLUE)
 
     def _leave(self, event: Any = None) -> None:
-        self.wrap.configure(bg=self.border)
         self.btn.configure(bg=self.bg)
+        set_round_outline(self.btn, self.border)
 
     def sync(self, text: Optional[str] = None) -> None:
         try:
@@ -715,6 +1222,7 @@ class CapsulePicker(object):
                 for w in ws:
                     w.configure(bg=row_bg)
 
+            roundify(row, radius=7)
             for w in widgets:
                 w.bind("<Button-1>", choose)
                 w.bind("<Enter>", enter)
@@ -837,6 +1345,7 @@ class ActionMenu(object):
                 for w in ws:
                     w.configure(bg=CARD)
 
+            roundify(row, radius=7)
             for w in widgets:
                 w.bind("<Button-1>", run)
                 w.bind("<Enter>", enter)
@@ -987,16 +1496,14 @@ def retheme_widgets(root: Any, mode: str) -> None:
                 if owner._icon_kind:
                     owner._icon = icon_image(owner._icon_kind, owner.fg, 15)
                     owner.btn.configure(image=owner._icon, compound="left")
+                set_round_outline(owner.btn, owner.border)
                 owner.sync()
             if getattr(w, "_bordered_field", None) is not None:
                 w.configure(bg=CARD, highlightbackground=LINE, highlightcolor=BLUE)
+                set_round_outline(w, LINE)
 
             for opt in ("background", "activebackground", "troughcolor", "selectbackground", "fieldbackground"):
                 if opt in keys and not (opt == "background" and getattr(w, "_static_theme_preview", False)):
-                    if isinstance(w, FlatButton) and opt == "background":
-                        wrap_bg = w._border or w._bg
-                        tk.Frame.configure(w, bg=wrap_bg)
-                        continue
                     nv = mapped(w.cget(opt), bg_map)
                     if nv:
                         w.configure(**{opt: nv})
@@ -1043,7 +1550,7 @@ def retheme_widgets(root: Any, mode: str) -> None:
                             w.tag_configure(tag, **opts)
                     except tk.TclError:
                         pass
-            redraw = getattr(w, "_gradient_redraw", None)
+            redraw = getattr(w, "_gradient_redraw", None) or getattr(w, "_pill_redraw", None)
             if callable(redraw):
                 redraw()
         except (tk.TclError, ValueError):
@@ -1054,5 +1561,14 @@ def retheme_widgets(root: Any, mode: str) -> None:
             return
         for child in children:
             visit(child)
+        try:
+            if isinstance(w, FlatButton):
+                # 外层衬底 Frame 始终与父容器背景一致（绕过 FlatButton 自定义的 configure/cget）。
+                tk.Frame.configure(w, bg=tk.Widget.cget(w.master, "bg"))
+                set_round_outline(w._btn, w._border)
+            elif getattr(w, "_round_cfg", None) is not None:
+                _round_apply(w)
+        except Exception:
+            pass
 
     visit(root)
