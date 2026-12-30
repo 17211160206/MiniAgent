@@ -1,12 +1,14 @@
 """桌面工作区回归，数据库和模型全部隔离。"""
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import desktop as d
+from miniagent import autostart
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -22,13 +24,54 @@ class WorkspaceTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    @unittest.skipUnless(os.name == "nt", "Windows 桌面")
+    def test_second_instance_signals_first(self):
+        import uuid
+        name = "Local\\MiniAgent.Test." + uuid.uuid4().hex
+        kernel, handle = d._instance_event(name)
+        try:
+            self.assertIsNone(d._instance_event(name))
+            self.assertEqual(kernel.WaitForSingleObject(handle, 0), 0)
+            self.assertEqual(kernel.WaitForSingleObject(handle, 0), 258)
+        finally:
+            kernel.CloseHandle(handle)
+
+    def test_packaged_autostart(self):
+        root = self.base / "含 空格"
+        exe = root / "MiniAgent.exe"
+        app = root / "app"
+        (app / "python").mkdir(parents=True)
+        exe.touch()
+        with patch.object(autostart, "__file__", str(app / "miniagent" / "autostart.py")), \
+                patch.object(d.sys, "executable", str(app / "python" / "pythonw.exe")):
+            self.assertEqual(autostart.command_line(), '"%s"' % exe)
+
+    def test_offline_check_button(self):
+        app = self.make_app()
+        win = app.open_settings(page="general")
+        with patch.object(subprocess, "Popen") as run:
+            run.return_value.poll.side_effect = [None, 0]
+            win.check_btn.invoke()
+            win._offline_check()
+            run.assert_called_once()
+            self.assertTrue(run.call_args[0][0][-1].endswith("desktop_check.py"))
+            self.assertEqual(str(win.check_btn.cget("state")), "disabled")
+            with patch.object(d.messagebox, "askyesno", return_value=False) as question:
+                win._check_status()
+                self.assertIn("自检通过", question.call_args[0][0])
+            self.assertIsNone(app.check_process)
+        win._close()
+
     def test_tray_background(self):
         from datetime import datetime
         from miniagent import schedule as s
         app = self.make_app()
         app.tray = tray = Mock()
-        with patch.object(d.messagebox, "askyesnocancel", return_value=True):
+        with patch.object(d.messagebox, "askokcancel") as prompt,                 patch.object(d.messagebox, "askyesnocancel") as legacy_prompt:
             app._close_window()
+            prompt.assert_not_called()
+            legacy_prompt.assert_not_called()
+        tray.notify.assert_not_called()
         self.assertTrue(app.tray_hidden)
         self.assertFalse(app.closing)
         now = datetime.now()
@@ -380,6 +423,241 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(d.db.list_sessions()[0]["title"], "原会话")
         self.assertEqual(d.db.session_workspace("old"), "")
 
+    def test_only_tray_menu_exit_closes_without_prompt(self):
+        app = self.make_app()
+        app.tray = tray = Mock()
+        with patch.object(d.messagebox, "askokcancel") as prompt:
+            app._close_window()
+            self.assertTrue(app.tray_hidden)
+            self.assertFalse(app.closing)
+            prompt.assert_not_called()
+            tray.notify.assert_not_called()
+
+            app.busy = True
+            with patch.object(app.rt, "shutdown") as shutdown,                     patch.object(app.root, "destroy") as destroy:
+                app._tray_action("exit")
+                self.assertTrue(app.closing)
+                shutdown.assert_called_once()
+                destroy.assert_called_once()
+            prompt.assert_not_called()
+
+    def test_theme_switch_from_settings_preserves_draft(self):
+        import json
+        app = self.make_app()
+        self.assertEqual(app.theme_mode, "dark")
+        sid = app.current_sid
+        app.input.insert("end", "未发送草稿")
+        grid = d.ttk.Treeview(app.root, style="Report.Treeview")
+        grid.tag_configure("stripe", background=d.ui_theme.FIELD_BG)
+        win = app.open_settings(page="appearance")
+        self.assertEqual(win.active_page, "appearance")
+        names = {win._theme_cards[k][1].cget("text") for k in ("dark", "light")}
+        self.assertEqual(names, {"深色模式", "浅色模式"})
+
+        win._theme_cards["light"][1].invoke()
+        root_bg = app.root.cget("bg")
+        self.assertEqual(app.theme_mode, "light")
+        self.assertEqual(str(root_bg).upper(), d.ui_theme.PALETTES["light"]["BG"])
+        saved = json.loads(Path(app.rt.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(saved["ui_theme_mode"], "light")
+
+        app.set_theme_mode("dark", True)
+        self.assertEqual(str(app.root.cget("bg")).upper(), d.ui_theme.PALETTES["dark"]["BG"])
+        self.assertEqual(app.current_sid, sid)
+        self.assertEqual(app.input.get("1.0", "end-1c"), "未发送草稿")
+        win._close(checked=True)
+
+    def test_archive_unarchive_and_manual_rename_ui(self):
+        app = self.make_app()
+        ws = str(self.a)
+        sid = d.db.create_session("原始标题", workspace=ws)
+        app._load_session(sid)
+        self.assertEqual(app.current_sid, sid)
+
+        d.db.rename_session(sid, "我的自定义标题")
+        d.db.rename_session(sid, "系统想改的自动名", custom=False)
+        self.assertEqual(d.db.get_session(sid)["title"], "我的自定义标题")
+
+        app._archive_session(sid)
+        self.assertTrue(d.db.get_session(sid)["archived"])
+        self.assertNotEqual(app.current_sid, sid)
+        self.assertNotIn(sid, app._session_items)
+
+        app._toggle_archived_view()
+        self.assertTrue(app._show_archived)
+        self.assertIn(sid, app._session_items)
+        item = app._session_items[sid][0]
+        self.assertEqual(item.time_lbl.cget("text"), "已归档")
+
+        app._unarchive_session(sid, open_after=True)
+        self.assertFalse(app._show_archived)
+        self.assertFalse(d.db.get_session(sid)["archived"])
+        self.assertEqual(d.db.session_workspace(sid), ws)
+        self.assertEqual(app.current_sid, sid)
+        self.assertEqual(d.db.get_session(sid)["title"], "我的自定义标题")
+
+    def test_editing_provider_keeps_custom_address(self):
+        app = self.make_app()
+        app.rt.cfg.set("onboarding.done", True)
+        app.rt.cfg.set("api_base", "https://third.invalid")
+        win = app.open_settings(page="model")
+        base = "https://api.deepseek.com/v1"
+        self.assertEqual(win.base_var.get(), base)
+        self.assertEqual(win.key_var.get(), "")
+        win._edit_provider_dialog({"name": "DeepSeek", "type": "openai", "api_base": base})
+        def values(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, d.tk.Entry):
+                    yield child.get()
+                yield from values(child)
+        popup = next(w for w in win.winfo_children() if isinstance(w, d.tk.Toplevel))
+        self.assertIn(base, list(values(popup)))
+        popup.destroy()
+        win._close(checked=True)
+
+    def test_provider_management_and_model_switch_ui(self):
+        app = self.make_app()
+        win = app.open_settings(page="model")
+        self.assertTrue(win.provider_list_frame.winfo_exists())
+
+        r = app.rt.save_provider({"name": "Claude测试", "type": "anthropic",
+                                  "api_base": "https://api.anthropic.com", "api_key": "sk-test-123"})
+        self.assertTrue(r.get("ok"), r)
+        pid = next(p["id"] for p in app.rt.models.providers() if p["name"] == "Claude测试")
+        r2 = app.rt.save_model({"id": "claude-m1", "label": "Claude Sonnet",
+                                "provider_id": pid, "model": "claude-sonnet-4-5", "enabled": True})
+        self.assertTrue(r2.get("ok"), r2)
+
+        win.refresh_provider_list()
+        texts = []
+        def collect(w):
+            for c in w.winfo_children():
+                if isinstance(c, d.tk.Label):
+                    texts.append(str(c.cget("text")))
+                collect(c)
+        collect(win.provider_list_frame)
+        self.assertIn("Claude测试", texts)
+
+        app._switch_model("claude-m1")
+        self.assertEqual(app.rt.models.active_id(), "claude-m1")
+        self.assertEqual(app.rt.cfg.get("provider"), "anthropic")
+        self.assertEqual(type(app.rt.llm).__name__, "AnthropicLLM")
+
+        sw = app.open_model_switcher()
+        self.assertIsNotNone(sw)
+        self.assertTrue(sw.winfo_exists())
+        sw.destroy()
+        app._model_switch_win = None
+        win._close(checked=True)
+
+    def test_step_status_has_no_turn_limit_text(self):
+        app = self.make_app()
+        app._render("step", {"step": 3, "max": 24})
+        self.assertEqual(app.status_var.get(), "正在处理…")
+        self.assertNotIn("/ 24", app.status_var.get())
+
+    def test_model_selector_in_input_bar_and_menu(self):
+        app = self.make_app()
+        mm = app.model_menu
+        self.assertIsNotNone(mm)
+        self.assertTrue(str(mm.wrap.winfo_manager()) == "pack")
+        # 旧的右上角两个下拉不再 pack 显示，更多菜单保留
+        self.assertEqual(str(app.model_picker.wrap.winfo_manager()), "")
+        self.assertEqual(str(app.effort_picker.wrap.winfo_manager()), "")
+        self.assertEqual(str(app.more_btn.winfo_manager()), "pack")
+
+        pop = mm.open()
+        self.assertIsNotNone(pop)
+        self.assertTrue(pop.winfo_exists())
+        labels = []
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, d.tk.Label):
+                    labels.append(str(c.cget("text")))
+                walk(c)
+        walk(pop)
+        self.assertIn("切换供应商", labels)
+        self.assertIn("思考", labels)
+
+        # 右侧飞出思考子菜单并切换为低
+        mm._toggle_sub("effort", mm._effort_row)
+        self.assertIsNotNone(mm.flyout)
+        mm._pick_effort("low")
+        self.assertEqual(app.rt.cfg.get("reasoning_effort"), "low")
+        self.assertIsNone(mm.pop)
+        self.assertIsNone(mm.flyout)
+
+    def test_ask_user_dialog_submit_and_dismiss(self):
+        import threading
+        import time
+        app = self.make_app()
+        qs = [{
+            "question": "选哪个方向？",
+            "header": "方向",
+            "options": [{"label": "方案甲", "description": "稳妥"}, {"label": "方案乙", "description": "激进"}],
+            "multi_select": False,
+        }]
+        results = []
+        t1 = threading.Thread(target=lambda: results.append(app._ask_user_from_worker(qs)))
+        t1.start()
+        deadline = time.time() + 3
+        while app.question_dialog is None and time.time() < deadline:
+            app.root.update()
+            time.sleep(0.02)
+        self.assertIsNotNone(app.question_dialog)
+        dlg = app.question_dialog
+        dlg._toggle(dlg._blocks[0], dlg._blocks[0]["items"][1])
+        dlg._submit()
+        t1.join(timeout=3)
+        self.assertFalse(t1.is_alive())
+        self.assertEqual(results[0]["answers"]["选哪个方向？"], "方案乙")
+        self.assertIsNone(app.question_dialog)
+
+        # 第二次模拟用户跳过/关闭
+        results2 = []
+        t2 = threading.Thread(target=lambda: results2.append(app._ask_user_from_worker(qs)))
+        t2.start()
+        deadline = time.time() + 3
+        while app.question_dialog is None and time.time() < deadline:
+            app.root.update()
+            time.sleep(0.02)
+        self.assertIsNotNone(app.question_dialog)
+        app.question_dialog._dismiss()
+        t2.join(timeout=3)
+        self.assertEqual(results2[0]["answers"], {})
+        self.assertIn("note", results2[0])
+        self.assertIsNone(app.question_dialog)
+
+    def test_plus_menu_and_plan_mode_ui(self):
+        app = self.make_app()
+        self.assertEqual(str(app.plus_btn.winfo_manager()), "pack")
+        self.assertEqual(str(app.model_menu.wrap.winfo_manager()), "pack")
+        self.assertEqual(str(app.plan_btn.winfo_manager()), "")
+
+        pop = app._open_plus_menu(app.plus_btn)
+        self.assertIsNotNone(pop)
+        self.assertTrue(pop.winfo_exists())
+        labels = []
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, d.tk.Label):
+                    labels.append(str(c.cget("text")))
+                walk(c)
+        walk(pop)
+        self.assertIn("文件", labels)
+        self.assertIn("计划", labels)
+        self.assertIn("启用计划模式", labels)
+        app.plus_menu.close()
+
+        app.plan_mode.set(True)
+        app.root.update()
+        self.assertEqual(str(app.plan_btn.winfo_manager()), "pack")
+        self.assertIn("计划模式", app.plan_btn.cget("text"))
+
+        app._toggle_plan_shortcut(None)
+        self.assertFalse(app.plan_mode.get())
+        self.assertEqual(str(app.plan_btn.winfo_manager()), "")
+
     def make_app(self):
         # 在主线程回收已经销毁的 Tk 窗口，避免后续网络线程触发 Tcl 析构。
         import gc
@@ -532,7 +810,9 @@ class WorkspaceTests(unittest.TestCase):
         app.input.insert("end", "未发送")
         app.session_grants.add("test")
         pages = []
+        app._auto_load_older("another-session", 0)
         for page in range(3):
+            self.assertTrue(app.history_bar.grid_info())
             self.assertEqual(app.page_index, page)
             pages.append([line for line in app.text.get("1.0", "end").splitlines()
                           if line.startswith("msg-")])

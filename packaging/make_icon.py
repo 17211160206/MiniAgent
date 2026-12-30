@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
 """生成 MiniAgent 品牌图标（纯标准库，无第三方依赖）。
 
-设计：极光青对角渐变圆角方块 + 一大一小白色四角星芒（AI 灵感与对话）。
-输出：packaging/assets/miniagent.ico（多尺寸 PNG 内嵌），以及仓库根 assets 同步副本。
+设计：紫青对角渐变圆角方块 + 一大一小白色四角星芒，与桌面主题一致。
+输出：packaging/assets/miniagent.ico，以及运行时同步副本 miniagent/assets/miniagent.ico。
 """
 import math
 import os
 import struct
 import zlib
 
-TOP_COLOR = (45, 212, 191)     # #2DD4BF
-BOTTOM_COLOR = (13, 148, 136)  # #0D9488
+TOP_COLOR = (139, 124, 255)    # #8B7CFF 电光紫
+BOTTOM_COLOR = (34, 211, 238)  # #22D3EE 冰川青
 WHITE = (255, 255, 255)
-SIZES = (16, 24, 32, 48, 64, 128, 256)
+SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 SS = 4  # 超采样倍数
 
 
@@ -43,23 +43,9 @@ def _point_in_poly(x, y, pts):
     return inside
 
 
-def _dist_to_segment(px, py, x1, y1, x2, y2):
-    dx, dy = x2 - x1, y2 - y1
-    if dx == 0 and dy == 0:
-        return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)))
-    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
-
-
 def _poly_aa(px, py, pts):
-    """点在多边形内为 1，边缘按距离做约 1 像素宽的平滑过渡。"""
-    dmin = min(_dist_to_segment(px, py, pts[i][0], pts[i][1],
-                                pts[(i + 1) % len(pts)][0], pts[(i + 1) % len(pts)][1])
-               for i in range(len(pts)))
-    edge = 0.55
-    if _point_in_poly(px, py, pts):
-        return min(1.0, max(0.0, (dmin + edge) / (2.0 * edge)))
-    return min(1.0, max(0.0, (edge - dmin) / (2.0 * edge)))
+    # 星芒内部直接实心，抗锯齿交给 4 倍超采样下采样，避免小尺寸下尖角被二次模糊抹平。
+    return 1.0 if _point_in_poly(px, py, pts) else 0.0
 
 
 def _rounded_cover(px, py, size, radius):
@@ -73,8 +59,8 @@ def _rounded_cover(px, py, size, radius):
 def render_rgba(size):
     big = size * SS
     radius = big * 0.225
-    main_star = _star_polygon(big * 0.44, big * 0.555, big * 0.285, big * 0.068)
-    sub_star = _star_polygon(big * 0.755, big * 0.235, big * 0.108, big * 0.026)
+    main_star = _star_polygon(big * 0.44, big * 0.55, big * 0.315, big * 0.115)
+    sub_star = _star_polygon(big * 0.765, big * 0.23, big * 0.12, big * 0.048)
     raw = bytearray(big * big * 4)
     idx = 0
     for y in range(big):
@@ -86,9 +72,9 @@ def render_rgba(size):
             t = (x + y) / (2.0 * big)
             color = _lerp(TOP_COLOR, BOTTOM_COLOR, t)
             alpha = 0.0
-            if big * 0.15 <= x <= big * 0.735 and big * 0.265 <= y <= big * 0.845:
+            if big * 0.1 <= x <= big * 0.8 and big * 0.2 <= y <= big * 0.9:
                 alpha = _poly_aa(x + 0.5, y + 0.5, main_star)
-            if big * 0.64 <= x <= big * 0.87 and big * 0.12 <= y <= big * 0.35:
+            if big * 0.62 <= x <= big * 0.91 and big * 0.09 <= y <= big * 0.37:
                 alpha = max(alpha, _poly_aa(x + 0.5, y + 0.5, sub_star))
             r = int(round(color[0] + (WHITE[0] - color[0]) * alpha))
             g = int(round(color[1] + (WHITE[1] - color[1]) * alpha))
@@ -132,8 +118,26 @@ def encode_png(rgba, size):
             + chunk(b"IEND", b""))
 
 
+def encode_bmp_icon(rgba, size):
+    """传统 32 位 BGRA 位图（含 AND 掩码），兼容性最好，任务栏各 API 都能精确按尺寸取用。"""
+    header = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, size * size * 4, 0, 0, 0, 0)
+    mask_row = ((size + 31) // 32) * 4
+    and_mask = bytes(mask_row * size)
+    pixels = bytearray()
+    for y in range(size - 1, -1, -1):
+        row = rgba[y * size * 4:(y + 1) * size * 4]
+        for x in range(size):
+            r, g, b, a = row[x * 4:x * 4 + 4]
+            pixels.extend((b, g, r, a))
+    return header + bytes(pixels) + and_mask
+
+
 def build_ico(sizes=SIZES):
-    images = [(size, encode_png(render_rgba(size), size)) for size in sizes]
+    images = []
+    for size in sizes:
+        rgba = render_rgba(size)
+        data = encode_png(rgba, size) if size >= 128 else encode_bmp_icon(rgba, size)
+        images.append((size, data))
     header = struct.pack("<HHH", 0, 1, len(images))
     offset = 6 + 16 * len(images)
     entries = []

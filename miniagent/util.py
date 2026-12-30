@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import time
+import urllib.request
 from typing import Any, Optional
 
 LOG = logging.getLogger("miniagent")
@@ -87,3 +88,14 @@ def now_str() -> str:
 
 def short(value: Any, limit: int = 160) -> str:
     return truncate(value, limit).replace("\n", " ")
+
+
+def api_request(url, headers, data=None, method=None):
+    """凭据只发给用户选择的地址，不能随重定向转发。"""
+    request = urllib.request.Request(url, data=data, method=method)
+    for name, value in headers.items():
+        if name.lower() in ("authorization", "x-api-key"):
+            request.add_unredirected_header(name, value)
+        else:
+            request.add_header(name, value)
+    return request

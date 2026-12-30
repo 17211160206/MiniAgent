@@ -10,6 +10,7 @@ import zlib
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import tkinter as tk
+from tkinter import ttk
 
 FONT_NAME = "Microsoft YaHei UI"
 MONO_NAME = "Consolas"
@@ -18,40 +19,73 @@ FONT = (FONT_NAME, 10)
 FONT_BOLD = (FONT_NAME, 10, "bold")
 FONT_SMALL = (FONT_NAME, 9)
 FONT_SMALL_BOLD = (FONT_NAME, 9, "bold")
-FONT_TITLE = (FONT_NAME, 14, "bold")
+FONT_TITLE = (FONT_NAME, 15, "bold")
 FONT_SECTION = (FONT_NAME, 11, "bold")
-SETTINGS_TITLE = (FONT_NAME, 12, "bold")
-NAV_BG = "#EEF3F1"
-NAV_ACTIVE = "#D8ECE7"
+SETTINGS_TITLE = (FONT_NAME, 15, "bold")
 
-SIDE_W = 256
-SIDE_BG = "#12211F"
-SIDE_CARD = "#192E2B"
-SIDE_HOVER = "#1E3835"
-SIDE_ACTIVE = "#234842"
-SIDE_INK = "#EEF8F6"
-SIDE_DIM = "#9DBBB5"
-SIDE_FAINT = "#66857F"
-SIDE_LINE = "#1F3734"
-SIDE_ACCENT = "#2DD4BF"
-SIDE_ACCENT_SOFT = "#5EEAD4"
+MODE_DARK = "dark"
+MODE_LIGHT = "light"
+_MODE = MODE_DARK
 
-BG = "#F5F8F7"
-CARD = "#FFFFFF"
-INK = "#132826"
-MUTED = "#5B7370"
-FAINT = "#8BA29E"
-BLUE = "#0F766E"
-BLUE_HOVER = "#0B5D57"
-BLUE_SOFT_HOVER = "#075E58"
-BLUE_BG = "#E4F5F1"
-ME_BUBBLE = "#D8F0EA"
-ME_INK = "#0E3B34"
-RED = "#D64541"
-RED_BG = "#FDECEA"
-LINE = "#DCE7E4"
-LINE_SOFT = "#E8F0EE"
-FIELD_BG = "#F2F6F5"
+PALETTES = {
+    MODE_DARK: {
+        "SIDE_W": 252, "SIDE_BG": "#0D111A", "SIDE_CARD": "#151C2B",
+        "SIDE_HOVER": "#192233", "SIDE_ACTIVE": "#1E2640", "SIDE_INK": "#EEF2FA",
+        "SIDE_DIM": "#909CB3", "SIDE_FAINT": "#637089", "SIDE_LINE": "#1D2637",
+        "SIDE_ACCENT": "#8B7CFF", "SIDE_ACCENT_SOFT": "#22D3EE",
+        "BG": "#0B0E15", "CARD": "#141A26", "CARD_RAISED": "#192131",
+        "INK": "#EEF2FA", "MUTED": "#909CB3", "FAINT": "#637089",
+        "BLUE": "#8B7CFF", "BLUE_HOVER": "#9D91FF", "BLUE_SOFT_HOVER": "#7A68F5",
+        "BLUE_BG": "#24203F", "CYAN": "#22D3EE", "CYAN_BG": "#132D38",
+        "ME_BUBBLE": "#29254A", "ME_INK": "#F3F1FF",
+        "RED": "#FB7185", "RED_BG": "#351923", "AMBER": "#FBBF24", "AMBER_BG": "#2D2414",
+        "GREEN": "#34D399", "GREEN_BG": "#123128",
+        "LINE": "#232D40", "LINE_SOFT": "#1A2232", "FIELD_BG": "#182133",
+        "CODE_BG": "#0D121C", "CODE_HEADER": "#151D2C", "CODE_FG": "#DCE4F5",
+        "NAV_BG": "#0D111A", "NAV_ACTIVE": "#24203F",
+        "SCROLL": "#2B364D", "SCROLL_HOVER": "#435070",
+        "SELECT_BG": "#3B3470", "SELECT_FG": "#FFFFFF",
+    },
+    MODE_LIGHT: {
+        "SIDE_W": 252, "SIDE_BG": "#F8FAFE", "SIDE_CARD": "#FFFFFF",
+        "SIDE_HOVER": "#F0F3FA", "SIDE_ACTIVE": "#ECE7FE", "SIDE_INK": "#162033",
+        "SIDE_DIM": "#5E6B84", "SIDE_FAINT": "#8A96AD", "SIDE_LINE": "#E2E8F3",
+        "SIDE_ACCENT": "#7657F6", "SIDE_ACCENT_SOFT": "#0891B2",
+        "BG": "#F5F7FC", "CARD": "#FFFFFF", "CARD_RAISED": "#FFFFFF",
+        "INK": "#162033", "MUTED": "#5E6B84", "FAINT": "#8A96AD",
+        "BLUE": "#7657F6", "BLUE_HOVER": "#6442E8", "BLUE_SOFT_HOVER": "#5635D6",
+        "BLUE_BG": "#EEEAFE", "CYAN": "#0891B2", "CYAN_BG": "#E3F7FB",
+        "ME_BUBBLE": "#ECE7FF", "ME_INK": "#2B2560",
+        "RED": "#E5484D", "RED_BG": "#FDECEC", "AMBER": "#D97706", "AMBER_BG": "#FFF5E0",
+        "GREEN": "#16A34A", "GREEN_BG": "#E8F8EF",
+        "LINE": "#E2E7F2", "LINE_SOFT": "#EDF1F8", "FIELD_BG": "#F0F4FC",
+        "CODE_BG": "#101622", "CODE_HEADER": "#1A2334", "CODE_FG": "#E5EBF7",
+        "NAV_BG": "#F8FAFE", "NAV_ACTIVE": "#ECE7FE",
+        "SCROLL": "#CBD5E5", "SCROLL_HOVER": "#A9B7CE",
+        "SELECT_BG": "#D7CEFF", "SELECT_FG": "#21194F",
+    },
+}
+
+LEGACY_PALETTE = {
+    "SIDE_W": 256, "SIDE_BG": "#12211F", "SIDE_CARD": "#192E2B",
+    "SIDE_HOVER": "#1E3835", "SIDE_ACTIVE": "#234842", "SIDE_INK": "#EEF8F6",
+    "SIDE_DIM": "#9DBBB5", "SIDE_FAINT": "#66857F", "SIDE_LINE": "#1F3734",
+    "SIDE_ACCENT": "#2DD4BF", "SIDE_ACCENT_SOFT": "#5EEAD4",
+    "BG": "#F5F8F7", "CARD": "#FFFFFF", "CARD_RAISED": "#FFFFFF",
+    "INK": "#132826", "MUTED": "#5B7370", "FAINT": "#8BA29E",
+    "BLUE": "#0F766E", "BLUE_HOVER": "#0B5D57", "BLUE_SOFT_HOVER": "#075E58",
+    "BLUE_BG": "#E4F5F1", "CYAN": "#0F766E", "CYAN_BG": "#E4F5F1",
+    "ME_BUBBLE": "#D8F0EA", "ME_INK": "#0E3B34",
+    "RED": "#D64541", "RED_BG": "#FDECEA", "AMBER": "#D97706", "AMBER_BG": "#FFF7E8",
+    "GREEN": "#16A34A", "GREEN_BG": "#E8F8EF",
+    "LINE": "#DCE7E4", "LINE_SOFT": "#E8F0EE", "FIELD_BG": "#F2F6F5",
+    "CODE_BG": "#182B29", "CODE_HEADER": "#203A36", "CODE_FG": "#E6F4F1",
+    "NAV_BG": "#EEF3F1", "NAV_ACTIVE": "#D8ECE7",
+    "SCROLL": "#B5CCC6", "SCROLL_HOVER": "#8FB3AB",
+    "SELECT_BG": "#A7E8DA", "SELECT_FG": "#0B2E29",
+}
+
+globals().update(PALETTES[MODE_DARK])
 
 _LOGO_32 = (
     "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAADcElEQVR42r2XSUxTURiFnzFscME8U2ZkSNRIjEOCCwORDXHj"
@@ -114,16 +148,76 @@ def _cached(key: str, factory: Callable[[], Any]) -> Any:
     return root._theme_images[key]
 
 
+def _inside_polygon(x: float, y: float, pts: Sequence[Tuple[float, float]]) -> bool:
+    inside = False
+    j = len(pts) - 1
+    for i in range(len(pts)):
+        xi, yi = pts[i]
+        xj, yj = pts[j]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi + 1e-12) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _brand_logo_png(size: int) -> bytes:
+    # 紫青渐变圆角方块 + 白色星芒，纯标准库超采样，保持 Win7 零依赖。
+    ss = 4
+    n = size * ss
+    rad = n * 0.23
+    def star_points(outer, inner):
+        return [(outer * math.cos(-math.pi / 2 + i * math.pi / 4),
+                 outer * math.sin(-math.pi / 2 + i * math.pi / 4)) if i % 2 == 0 else
+                (inner * math.cos(-math.pi / 2 + i * math.pi / 4),
+                 inner * math.sin(-math.pi / 2 + i * math.pi / 4)) for i in range(8)]
+    star_big = star_points(0.315, 0.115)
+    star_small = star_points(0.12, 0.048)
+    rows = []
+    for py in range(n):
+        row = []
+        ny = (py + 0.5) / n
+        for px in range(n):
+            nx = (px + 0.5) / n
+            # 到圆角方块的归一化距离
+            cx = min(max(nx, rad / n), 1.0 - rad / n)
+            cy = min(max(ny, rad / n), 1.0 - rad / n)
+            dist = math.hypot(nx - cx, ny - cy) - rad / n
+            if dist > 0.5 / n:
+                row.append((0, 0, 0, 0))
+                continue
+            t = min(1.0, max(0.0, (nx + ny - 0.25) / 1.5))
+            r = int(139 + (34 - 139) * t)
+            g = int(124 + (211 - 124) * t)
+            b = int(255 + (238 - 255) * t)
+            sx, sy = nx - 0.44, ny - 0.55
+            white = _inside_polygon(sx, sy, star_big)
+            if _inside_polygon(nx - 0.765, ny - 0.23, star_small):
+                white = True
+            if white:
+                row.append((255, 255, 255, 255))
+            else:
+                row.append((r, g, b, 255))
+        rows.append(row)
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)
+        for x in range(size):
+            block = [rows[y * ss + dy][x * ss + dx] for dy in range(ss) for dx in range(ss)]
+            for c in range(4):
+                raw.append(sum(p[c] for p in block) // len(block))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
 def logo_image(size: int = 32) -> Any:
     def make() -> Any:
-        base = tk.PhotoImage(data=_LOGO_32 if size <= 32 else _LOGO_64)
-        if size == 16:
-            return base.subsample(2, 2)
-        if size not in (32, 64):
-            factor = max(1, base.width() // size)
-            return base.subsample(factor, factor)
-        return base
-    return _cached("logo_%d" % size, make)
+        return tk.PhotoImage(data=_b64(_brand_logo_png(size)))
+    return _cached("brand_logo_%d" % size, make)
 
 
 class _Raster(object):
@@ -320,6 +414,29 @@ def _draw_icon(ras: _Raster, kind: str) -> None:
         ras.line(*pt(4, 6.5), *pt(20, 6.5), w(1.9), col)
         ras.line(*pt(4, 12), *pt(20, 12), w(1.9), col)
         ras.line(*pt(4, 17.5), *pt(20, 17.5), w(1.9), col)
+    elif kind == "sun":
+        ras.circle(*pt(12, 12), w(4), w(1.9), col)
+        for i in range(8):
+            a = i * math.pi / 4.0
+            ras.line(*pt(12 + 6.5 * math.cos(a), 12 + 6.5 * math.sin(a)),
+                     *pt(12 + 8.8 * math.cos(a), 12 + 8.8 * math.sin(a)), w(1.8), col)
+    elif kind == "moon":
+        pts = [(17.5, 5), (13, 4.6), (9, 6.3), (6.4, 9.5), (5.8, 13.5), (7.6, 17.2),
+               (11, 19.6), (15, 19.8), (18, 17.8), (14, 17.5), (10.8, 15), (10, 11.2), (12, 7.5)]
+        ras.polygon([pt(x, y) for x, y in pts], col)
+    elif kind == "clock":
+        ras.circle(*pt(12, 12), w(8), w(1.9), col)
+        ras.line(*pt(12, 7), *pt(12, 12.5), w(1.9), col)
+        ras.line(*pt(12, 12.5), *pt(15.5, 14.5), w(1.8), col)
+    elif kind == "cpu":
+        for a, b, c, d in ((9, 2, 9, 5), (15, 2, 15, 5), (9, 19, 9, 22), (15, 19, 15, 22),
+                           (2, 9, 5, 9), (2, 15, 5, 15), (19, 9, 22, 9), (19, 15, 22, 15)):
+            ras.line(*pt(a, b), *pt(c, d), w(1.8), col)
+        ras.polyline([pt(5, 5), pt(19, 5), pt(19, 19), pt(5, 19)], w(1.9), col, closed=True)
+        ras.polyline([pt(9, 9), pt(15, 9), pt(15, 15), pt(9, 15)], w(1.5), col, closed=True)
+
+
+_ICON_META: Dict[str, Tuple[str, str, int]] = {}
 
 
 def icon_image(kind: str, color: str, size: int = 16) -> Any:
@@ -330,8 +447,36 @@ def icon_image(kind: str, color: str, size: int = 16) -> Any:
         for i in range(0, len(ras.buf), 4):
             if ras.buf[i + 3] > 0:
                 ras.buf[i], ras.buf[i + 1], ras.buf[i + 2] = col[0], col[1], col[2]
-        return tk.PhotoImage(data=_b64(ras.to_png_bytes()))
+        img = tk.PhotoImage(data=_b64(ras.to_png_bytes()))
+        _ICON_META[str(img)] = (kind, color, size)
+        return img
     return _cached("icon_%s_%s_%d" % (kind, color, size), make)
+
+
+def gradient_bar(parent: Any, height: int = 2) -> Any:
+    """紫到青的品牌渐变细条，换主题时自动重绘。"""
+    cv = tk.Canvas(parent, height=height, bg=parent.cget("bg"), highlightthickness=0, bd=0)
+
+    def draw(event: Any = None) -> None:
+        w = max(2, cv.winfo_width())
+        cv.delete("all")
+        c1, c2 = (BLUE, CYAN) if _MODE == MODE_DARK else ("#7657F6", "#06B6D4")
+        r1, g1, b1 = _hex_rgb(c1)
+        r2, g2, b2 = _hex_rgb(c2)
+        steps = min(w, 180)
+        for i in range(steps):
+            t = i / max(1, steps - 1)
+            color = "#%02x%02x%02x" % (int(r1 + (r2 - r1) * t),
+                                      int(g1 + (g2 - g1) * t), int(b1 + (b2 - b1) * t))
+            x0 = int(w * i / steps)
+            x1 = int(w * (i + 1) / steps) + 1
+            cv.create_rectangle(x0, 0, x1, height, fill=color, outline="")
+        cv.create_rectangle(0, 0, w, height, outline="", stipple="gray75")
+
+    cv._gradient_redraw = draw
+    cv.bind("<Configure>", draw)
+    cv.after_idle(draw)
+    return cv
 
 
 def _b64(data: bytes) -> str:
@@ -340,13 +485,16 @@ def _b64(data: bytes) -> str:
 
 
 class FlatButton(tk.Frame):
-    """外层 1px 实线边框 + 内层扁平 Button，规避 Windows 虚线焦点框。"""
+    """外层细边框 + 内层扁平按钮，避免 Windows 默认虚线焦点框。"""
 
     def __init__(self, parent: Any, text: str, command: Callable[[], Any],
-                 bg: str = CARD, fg: Any = INK, hover_bg: Any = FIELD_BG,
+                 bg: Optional[str] = None, fg: Any = None, hover_bg: Optional[str] = None,
                  border: Optional[str] = None, hover_border: Optional[str] = None,
                  font: Any = FONT_SMALL, padx: int = 10, pady: int = 4,
                  active_fg: Optional[str] = None, icon: Optional[Any] = None):
+        bg = bg or CARD
+        fg = fg or INK
+        hover_bg = hover_bg or FIELD_BG
         has_border = bool(border)
         tk.Frame.__init__(self, parent, bg=border or bg,
                          padx=1 if has_border else 0, pady=1 if has_border else 0,
@@ -394,7 +542,7 @@ class FlatButton(tk.Frame):
 
 
 def flat_button(parent: Any, text: str, command: Callable[[], Any],
-                bg: str = CARD, fg: Any = INK, hover_bg: Any = FIELD_BG,
+                bg: Optional[str] = None, fg: Any = None, hover_bg: Optional[str] = None,
                 border: Optional[str] = None, hover_border: Optional[str] = None,
                 font: Any = FONT_SMALL, padx: int = 10, pady: int = 4,
                 active_fg: Optional[str] = None, icon: Optional[Any] = None) -> Any:
@@ -405,35 +553,42 @@ def flat_button(parent: Any, text: str, command: Callable[[], Any],
 
 def settings_button(parent, text, command, primary=False):
     return flat_button(parent, text, command, bg=BLUE if primary else CARD,
-                       fg=CARD if primary else INK, border=BLUE if primary else LINE,
-                       hover_bg=BLUE_HOVER if primary else FIELD_BG, padx=13, pady=4)
+                       fg="#FFFFFF" if primary else INK, border=BLUE if primary else LINE,
+                       hover_bg=BLUE_HOVER if primary else FIELD_BG, padx=14, pady=6)
+
+
+def _switch_image(enabled: bool) -> Any:
+    def make():
+        raster = _Raster(36 * 4)
+        raster.line(44, 72, 100, 72, 72, _hex_rgb(BLUE if enabled else FAINT))
+        raster.circle(100 if enabled else 44, 72, 27, None, (255, 255, 255))
+        return tk.PhotoImage(data=_b64(raster.to_png_bytes()))
+    return _cached("switch_%s_%s" % (_MODE, str(enabled)), make)
 
 
 def settings_switch(parent, enabled, command):
-    def make():
-        raster = _Raster(36 * 4)
-        raster.line(40, 72, 104, 72, 76, _hex_rgb(BLUE if enabled else "#A8BAB8"))
-        raster.circle(104 if enabled else 40, 72, 28, None, (255, 255, 255))
-        return tk.PhotoImage(data=_b64(raster.to_png_bytes()))
-    image = _cached("switch_" + str(enabled), make)
-    return tk.Button(parent, image=image, text="已启用" if enabled else "已停用",
-                     command=command, relief="flat", bd=0, highlightthickness=0,
-                     bg=CARD, activebackground=CARD, cursor="hand2")
+    btn = tk.Button(parent, image=_switch_image(bool(enabled)), text="",
+                    command=command, relief="flat", bd=0, highlightthickness=0,
+                    bg=CARD, activebackground=CARD, cursor="hand2", padx=2, pady=0)
+    btn._switch_enabled = bool(enabled)
+    return btn
 
 
 class BorderedField(object):
     """细边框输入框容器，聚焦时外框变品牌色。"""
 
     def __init__(self, parent: Any, textvariable: Any, width: int = 20, show: str = "",
-                 font: Any = FONT, bg: str = CARD):
+                 font: Any = FONT, bg: Optional[str] = None):
+        bg = bg or CARD
         self.frame = tk.Frame(parent, bg=bg, highlightthickness=1,
-                              highlightbackground=LINE, highlightcolor=LINE)
+                              highlightbackground=LINE, highlightcolor=BLUE)
+        self.frame._bordered_field = self
         self.entry = tk.Entry(self.frame, textvariable=textvariable, width=width,
                               show=show, font=font, bg=bg, fg=INK, relief="flat",
                               bd=0, highlightthickness=0, insertbackground=BLUE)
-        self.entry.pack(fill="x", expand=True, padx=10, pady=6)
+        self.entry.pack(fill="x", expand=True, padx=10, pady=7)
         self.entry.bind("<FocusIn>", lambda e: self.frame.configure(highlightbackground=BLUE, highlightcolor=BLUE))
-        self.entry.bind("<FocusOut>", lambda e: self.frame.configure(highlightbackground=LINE, highlightcolor=LINE))
+        self.entry.bind("<FocusOut>", lambda e: self.frame.configure(highlightbackground=LINE, highlightcolor=BLUE))
 
 
 def _watch_popup(root, popup):
@@ -455,9 +610,13 @@ class CapsulePicker(object):
     def __init__(self, parent: Any, combobox: Any, label_fn: Callable[[str], str],
                  item_fn: Optional[Callable[[], Sequence[Tuple[str, int]]]] = None,
                  on_change: Optional[Callable[[int], Any]] = None,
-                 icon_kind: Optional[str] = None, bg: str = FIELD_BG,
-                 hover_bg: str = "#E4EFEB", border: str = FIELD_BG, fg: Any = INK,
+                 icon_kind: Optional[str] = None, bg: Optional[str] = None,
+                 hover_bg: Optional[str] = None, border: Optional[str] = None, fg: Any = None,
                  font: Any = FONT_SMALL):
+        bg = bg or FIELD_BG
+        hover_bg = hover_bg or FIELD_BG
+        border = border or LINE
+        fg = fg or INK
         self.combobox = combobox
         self.label_fn = label_fn
         self.item_fn = item_fn
@@ -467,13 +626,15 @@ class CapsulePicker(object):
         self.border = border
         self.fg = fg
         self.pop: Optional[Any] = None
+        self._icon_kind = icon_kind
         self._root = parent.winfo_toplevel()
         self._icon = icon_image(icon_kind, fg, 15) if icon_kind else None
         self.wrap = tk.Frame(parent, bg=border, padx=1, pady=1, cursor="hand2",
                              highlightthickness=0, bd=0)
+        self.wrap._capsule_owner = self
         self.btn = tk.Button(self.wrap, text="", font=font, bg=bg, fg=fg,
                              activebackground=hover_bg, activeforeground=fg,
-                             relief="flat", bd=0, cursor="hand2", padx=10, pady=4,
+                             relief="flat", bd=0, cursor="hand2", padx=11, pady=5,
                              highlightthickness=0, anchor="w", command=self.toggle)
         self.btn.pack(fill="both", expand=True)
         self._hover_border = border
@@ -486,7 +647,7 @@ class CapsulePicker(object):
 
     def _enter(self, event: Any = None) -> None:
         if str(self.combobox.cget("state")) != "disabled":
-            self.wrap.configure(bg="#B5DCD2")
+            self.wrap.configure(bg=BLUE)
             self.btn.configure(bg=self.hover_bg)
 
     def _leave(self, event: Any = None) -> None:
@@ -525,7 +686,7 @@ class CapsulePicker(object):
             pop.attributes("-topmost", True)
         except Exception:
             pass
-        pop.configure(bg=CARD, highlightthickness=1, highlightbackground="#C8D9D5")
+        pop.configure(bg=CARD, highlightthickness=1, highlightbackground=LINE)
         inner = tk.Frame(pop, bg=CARD, padx=4, pady=4)
         inner.pack(fill="both", expand=True)
         for label, idx in pairs:
@@ -548,7 +709,7 @@ class CapsulePicker(object):
 
             def enter(event: Any = None, ws=widgets) -> None:
                 for w in ws:
-                    w.configure(bg="#EEF7F5")
+                    w.configure(bg=FIELD_BG)
 
             def leave(event: Any = None, ws=widgets) -> None:
                 for w in ws:
@@ -635,7 +796,7 @@ class ActionMenu(object):
             pop.attributes("-topmost", True)
         except Exception:
             pass
-        pop.configure(bg=CARD, highlightthickness=1, highlightbackground="#C8D9D5")
+        pop.configure(bg=CARD, highlightthickness=1, highlightbackground=LINE)
         inner = tk.Frame(pop, bg=CARD, padx=5, pady=5)
         inner.pack(fill="both", expand=True)
         for entry in self.items:
@@ -670,7 +831,7 @@ class ActionMenu(object):
 
             def enter(event: Any = None, ws=widgets) -> None:
                 for w in ws:
-                    w.configure(bg="#EEF7F5")
+                    w.configure(bg=FIELD_BG)
 
             def leave(event: Any = None, ws=widgets) -> None:
                 for w in ws:
@@ -714,3 +875,184 @@ class ActionMenu(object):
                 pass
         if getattr(self.root, "_action_menu", None) is self:
             self.root._action_menu = None
+
+
+
+_BG_KEYS = ("SIDE_BG", "SIDE_CARD", "SIDE_HOVER", "SIDE_ACTIVE", "BG", "CARD", "CARD_RAISED",
+            "BLUE", "BLUE_HOVER", "BLUE_BG", "CYAN", "CYAN_BG", "ME_BUBBLE",
+            "RED", "RED_BG", "AMBER", "AMBER_BG", "GREEN", "GREEN_BG", "FIELD_BG",
+            "LINE", "LINE_SOFT", "SIDE_LINE", "SIDE_ACCENT_SOFT",
+            "NAV_BG", "NAV_ACTIVE", "CODE_BG", "CODE_HEADER",
+            "SCROLL", "SCROLL_HOVER", "SELECT_BG", "SIDE_ACCENT")
+_FG_KEYS = ("SIDE_INK", "SIDE_DIM", "SIDE_FAINT", "INK", "MUTED", "FAINT", "BLUE", "BLUE_HOVER",
+            "CYAN", "ME_INK", "RED", "AMBER", "GREEN", "SIDE_ACCENT", "SIDE_ACCENT_SOFT")
+_BORDER_KEYS = ("LINE", "LINE_SOFT", "SIDE_LINE", "BLUE", "BLUE_BG", "SIDE_ACCENT")
+
+
+def _build_color_maps(mode: str) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, str], Dict[str, str]]:
+    target = PALETTES[MODE_LIGHT if mode == MODE_LIGHT else MODE_DARK]
+    bg_map: Dict[str, str] = {}
+    fg_map: Dict[str, str] = {}
+    border_map: Dict[str, str] = {}
+    for pal in (LEGACY_PALETTE, PALETTES[MODE_DARK], PALETTES[MODE_LIGHT]):
+        for key in _BG_KEYS:
+            bg_map[pal[key].lower()] = target[key]
+        for key in _FG_KEYS:
+            fg_map[pal[key].lower()] = target[key]
+        for key in _BORDER_KEYS:
+            border_map[pal[key].lower()] = target[key]
+
+    extra_bg = {
+        "#172B28": "CARD", "#1F3734": "LINE", "#2A4D47": "LINE", "#284742": "LINE",
+        "#F0F9F6": "BLUE_BG", "#F7FAF9": "FIELD_BG", "#F2F8F6": "BLUE_BG",
+        "#E4EFEB": "FIELD_BG", "#F0F8F5": "BLUE_BG", "#EEF7F5": "BLUE_BG",
+        "#EAF2F0": "FIELD_BG", "#DDF3EE": "BLUE_BG", "#E1F3EF": "BLUE_BG",
+        "#EAF2F0": "FIELD_BG", "#262626": "CARD", "#383838": "FIELD_BG", "#505050": "LINE",
+        "#FFF7E8": "AMBER_BG", "#FFFBEB": "AMBER_BG", "#F7E2BC": "AMBER_BG", "#FDE68A": "AMBER_BG",
+        "#E2F2EE": "BLUE_BG", "#D2E0DD": "LINE", "#CBE6DF": "LINE", "#C9DAD8": "LINE",
+        "#F9FAFB": "BLUE_BG", "#B5CCC6": "SCROLL", "#8FB3AB": "SCROLL_HOVER",
+    }
+    for old, key in extra_bg.items():
+        bg_map[old.lower()] = target[key]
+    bg_map["#ffffff"] = target["CARD"]
+    extra_fg = {
+        "#0C2824": "INK", "#10332E": "INK", "#16433D": "INK", "#1D544C": "MUTED", "#2B5E57": "MUTED",
+        "#476560": "MUTED", "#5B7672": "MUTED", "#45615F": "MUTED", "#213744": "INK", "#1F3330": "INK",
+        "#B6CFCA": "SIDE_DIM", "#A9C4BF": "SIDE_DIM", "#D3E6E2": "SIDE_INK",
+        "#DFF5F0": "INK", "#006F69": "BLUE", "#075E58": "BLUE", "#115E59": "BLUE",
+        "#92400E": "AMBER", "#A56A18": "AMBER", "#B45309": "AMBER",
+        "#EFEFEF": "INK", "#C6C6C6": "MUTED", "#B9B9B9": "MUTED", "#AAAAAA": "FAINT",
+        "#A9322C": "RED",
+    }
+    for old, key in extra_fg.items():
+        fg_map[old.lower()] = target[key]
+    for extra in ("#B5DCD2", "#C8D9D5"):
+        border_map[extra.lower()] = target["LINE"]
+    # 普通前景色不动纯白（紫色主按钮上的白字），选中文字单独映射。
+    fg_map.pop("#ffffff", None)
+    select_fg_map = dict(fg_map)
+    select_fg_map["#ffffff"] = target["SELECT_FG"]
+    select_fg_map["#0b2e29"] = target["SELECT_FG"]
+    return bg_map, fg_map, border_map, select_fg_map
+
+
+def set_mode(mode: str) -> str:
+    """只更新 ui_theme 模块色板，返回规范化后的模式名。"""
+    global _MODE
+    _MODE = MODE_LIGHT if mode == MODE_LIGHT else MODE_DARK
+    globals().update(PALETTES[_MODE])
+    return _MODE
+
+
+def current_mode() -> str:
+    return _MODE
+
+
+def retheme_widgets(root: Any, mode: str) -> None:
+    """把已存在的 Tk 控件与 Text 标签映射到新色板，不重建业务控件。"""
+    mode = MODE_LIGHT if mode == MODE_LIGHT else MODE_DARK
+    bg_map, fg_map, border_map, select_fg_map = _build_color_maps(mode)
+    set_mode(mode)
+
+    def mapped(value: Any, mapping: Dict[str, str]) -> Optional[str]:
+        if value is None:
+            return None
+        return mapping.get(str(value).lower())
+
+    def visit(w: Any) -> None:
+        try:
+            keys = set(w.keys())
+            if isinstance(w, FlatButton):
+                for attr in ("_bg", "_hover_bg"):
+                    new_v = mapped(getattr(w, attr, None), bg_map)
+                    if new_v:
+                        setattr(w, attr, new_v)
+                for attr in ("_border", "_hover_border"):
+                    old_val = getattr(w, attr, None)
+                    new_v = mapped(old_val, border_map) or mapped(old_val, bg_map)
+                    if new_v:
+                        setattr(w, attr, new_v)
+            owner = getattr(w, "_capsule_owner", None)
+            if owner is not None:
+                for attr in ("bg", "hover_bg"):
+                    new_v = mapped(getattr(owner, attr, None), bg_map)
+                    if new_v:
+                        setattr(owner, attr, new_v)
+                for attr in ("border", "_hover_border"):
+                    old_val = getattr(owner, attr, None)
+                    new_v = mapped(old_val, border_map) or mapped(old_val, bg_map)
+                    if new_v:
+                        setattr(owner, attr, new_v)
+                owner.fg = fg_map.get(str(owner.fg).lower(), owner.fg)
+                if owner._icon_kind:
+                    owner._icon = icon_image(owner._icon_kind, owner.fg, 15)
+                    owner.btn.configure(image=owner._icon, compound="left")
+                owner.sync()
+            if getattr(w, "_bordered_field", None) is not None:
+                w.configure(bg=CARD, highlightbackground=LINE, highlightcolor=BLUE)
+
+            for opt in ("background", "activebackground", "troughcolor", "selectbackground", "fieldbackground"):
+                if opt in keys and not (opt == "background" and getattr(w, "_static_theme_preview", False)):
+                    if isinstance(w, FlatButton) and opt == "background":
+                        wrap_bg = w._border or w._bg
+                        tk.Frame.configure(w, bg=wrap_bg)
+                        continue
+                    nv = mapped(w.cget(opt), bg_map)
+                    if nv:
+                        w.configure(**{opt: nv})
+            for opt in ("fg", "foreground", "activeforeground"):
+                if opt in keys:
+                    nv = mapped(w.cget(opt), fg_map)
+                    if nv:
+                        w.configure(**{opt: nv})
+            if "selectforeground" in keys:
+                nv = mapped(w.cget("selectforeground"), select_fg_map)
+                if nv:
+                    w.configure(selectforeground=nv)
+            if "insertbackground" in keys:
+                w.configure(insertbackground=BLUE)
+            for opt in ("highlightbackground", "highlightcolor"):
+                if opt in keys:
+                    nv = mapped(w.cget(opt), border_map)
+                    if nv:
+                        w.configure(**{opt: nv})
+            if "image" in keys:
+                if hasattr(w, "_switch_enabled"):
+                    w.configure(image=_switch_image(bool(w._switch_enabled)), bg=CARD, activebackground=CARD)
+                else:
+                    meta = _ICON_META.get(str(w.cget("image") or ""))
+                    if meta:
+                        kind, old_color, size = meta
+                        nc = fg_map.get(old_color.lower(), old_color)
+                        w.configure(image=icon_image(kind, nc, size))
+            if isinstance(w, ttk.Treeview) and w.cget("style") == "Report.Treeview":
+                w.tag_configure("stripe", background=FIELD_BG)
+            if isinstance(w, tk.Text):
+                for tag in w.tag_names():
+                    try:
+                        tbg = w.tag_cget(tag, "background")
+                        tfg = w.tag_cget(tag, "foreground")
+                        opts = {}
+                        nv = mapped(tbg, bg_map) if tbg else None
+                        fv = mapped(tfg, fg_map) if tfg else None
+                        if nv:
+                            opts["background"] = nv
+                        if fv:
+                            opts["foreground"] = fv
+                        if opts:
+                            w.tag_configure(tag, **opts)
+                    except tk.TclError:
+                        pass
+            redraw = getattr(w, "_gradient_redraw", None)
+            if callable(redraw):
+                redraw()
+        except (tk.TclError, ValueError):
+            pass
+        try:
+            children = w.winfo_children()
+        except tk.TclError:
+            return
+        for child in children:
+            visit(child)
+
+    visit(root)

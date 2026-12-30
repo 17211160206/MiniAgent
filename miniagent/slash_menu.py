@@ -3,6 +3,8 @@ import re
 import tkinter as tk
 from tkinter import ttk
 
+from . import ui_theme as ui
+
 
 class SlashMenu:
     def __init__(self, app):
@@ -11,16 +13,16 @@ class SlashMenu:
         self.items = []
         self.prefix = ""
         self.chips = {}
-        self.frame = tk.Frame(app.root, bg="white", highlightthickness=1,
-                              highlightbackground="#C9DAD8")
-        self.header = tk.Label(self.frame, bg="#F2F7F6", fg="#45615F", anchor="w",
+        self.frame = tk.Frame(app.root, bg=ui.CARD, highlightthickness=1,
+                              highlightbackground=ui.LINE)
+        self.header = tk.Label(self.frame, bg=ui.FIELD_BG, fg=ui.MUTED, anchor="w",
                                padx=10, pady=5, font=("Microsoft YaHei UI", 9))
         self.header.pack(fill="x")
         self.box = box = tk.Listbox(self.frame, borderwidth=0, highlightthickness=0,
                                     activestyle="none", exportselection=False, takefocus=False,
-                                    font=("Microsoft YaHei UI", 11), fg="#213744",
-                                    selectbackground="#DDF3EE", selectforeground="#075E58",
-                                    bg="white", cursor="hand2")
+                                    font=("Microsoft YaHei UI", 11), fg=ui.INK,
+                                    selectbackground=ui.BLUE_BG, selectforeground=ui.BLUE,
+                                    bg=ui.CARD, highlightbackground=ui.LINE, cursor="hand2")
         scroll = ttk.Scrollbar(self.frame, command=box.yview, takefocus=False)
         scroll.pack(side="right", fill="y")
         box.config(yscrollcommand=scroll.set)
@@ -50,6 +52,8 @@ class SlashMenu:
     def commands(self):
         a = self.app
         yield "new", "新建对话", a.new_chat
+        yield "model", "切换模型（选择其它供应商或模型）", a.open_model_switcher
+        yield "provider", "管理模型供应商", lambda: a.open_settings(page="model")
         yield "cron", "定时任务与提醒", lambda: a.scheduler.open()
         yield "skills", "管理、导入或创建技能", a.open_skills
         yield "context", "查看上下文与用量", a.open_context
@@ -89,16 +93,16 @@ class SlashMenu:
         for name in chosen:
             if name in self.chips:
                 continue
-            chip = tk.Frame(field, bg="#E1F3EF", cursor="hand2")
+            chip = tk.Frame(field, bg=ui.BLUE_BG, cursor="hand2")
             title = name if len(name) <= 30 else name[:27] + "…"
-            label = tk.Label(chip, text="/" + title, bg="#E1F3EF", fg="#006F69",
+            label = tk.Label(chip, text="/" + title, bg=ui.BLUE_BG, fg=ui.BLUE,
                              font=("Microsoft YaHei UI", 9, "bold"), padx=6, pady=2)
             label.pack(side="left")
             label.bind("<Button-1>", lambda e: self.app.open_skills())
             close = tk.Button(chip, text="×", command=lambda n=name: self.remove(n),
                               font=("Microsoft YaHei UI", 10), relief="flat", bd=0,
-                              bg="#E1F3EF", activebackground="#C0E6DE", fg="#006F69",
-                              takefocus=False, padx=4, pady=0, cursor="hand2")
+                              bg=ui.BLUE_BG, activebackground=ui.FIELD_BG, activeforeground=ui.BLUE,
+                              fg=ui.BLUE, takefocus=False, padx=4, pady=0, cursor="hand2")
             close.pack(side="left")
             self.chips[name] = chip
             field.window_create("insert", window=chip, padx=2, pady=1, align="center")

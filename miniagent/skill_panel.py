@@ -72,8 +72,8 @@ def row(parent, side="top", pady=0):
     return bar
 
 
-def label(parent, text, font=ui.FONT_SMALL, color=ui.MUTED):
-    return tk.Label(parent, text=text, font=font, fg=color, bg=ui.CARD,
+def label(parent, text, font=ui.FONT_SMALL, color=None):
+    return tk.Label(parent, text=text, font=font, fg=color or ui.MUTED, bg=ui.CARD,
                     anchor="w", justify="left", bd=0, padx=0)
 
 
@@ -193,8 +193,10 @@ class SkillPanel:
                 self.detail(item)
             else:
                 self.populate()
-        ui.settings_switch(parent, bool(self.lib.get(item.name)), lambda: self.run(toggle)).pack(
-            side="right" if detail else "left", padx=(4, 12))
+        enabled = bool(self.lib.get(item.name))
+        btn = ui.settings_switch(parent, enabled, lambda: self.run(toggle))
+        btn.configure(text="已启用" if enabled else "已停用")
+        btn.pack(side="right" if detail else "left", padx=(4, 12))
 
     def listing(self):
         self.clear()
@@ -320,7 +322,7 @@ class SkillPanel:
         for widget in (info, title, desc):
             widget.bind("<Button-1>", show)
         info.bind("<Return>", show)
-        info.bind("<Enter>", lambda e: hover("#F9FAFB"))
+        info.bind("<Enter>", lambda e: hover(ui.FIELD_BG))
         info.bind("<Leave>", lambda e: hover(ui.CARD))
 
     def detail(self, item):

@@ -27,6 +27,12 @@ def _launcher() -> Tuple[str, str]:
     if not os.path.exists(pyw):
         pyw = sys.executable
     here = os.path.dirname(os.path.abspath(__file__))
+    app = os.path.dirname(here)
+    launcher = os.path.join(os.path.dirname(app), "MiniAgent.exe")
+    if (os.path.basename(app).lower() == "app" and
+            os.path.normcase(exe_dir) == os.path.normcase(os.path.join(app, "python"))
+            and os.path.isfile(launcher)):
+        return launcher, ""
     # <安装目录>/miniagent/autostart.py -> <安装目录>/desktop.py
     script = os.path.join(os.path.dirname(here), "desktop.py")
     if not os.path.exists(script):

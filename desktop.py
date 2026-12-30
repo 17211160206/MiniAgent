@@ -63,14 +63,16 @@ except ImportError as exc:
 
 import re
 
-from miniagent.config import Config
+from miniagent.config import Config, home_dir as _home_dir
+from miniagent.onboarding import check_setup, friendly_tool, humanize_error
+from miniagent.composer_menus import ModelMenu, PlusMenu, EFFORT_CHOICES, _provider_label
+from miniagent.desktop_dialogs import AskUserDialog, ConfirmDialog, CONFIRM_TIMEOUT
+from miniagent.desktop_settings import SetupWizard
+from miniagent.window_style import (_apply_window_icon, _apply_caption_style,
+                                    _window_icon_path, _release_icons)
 from miniagent.planner import REPORT_PROMPT
 from miniagent.util import is_within
-from miniagent.onboarding import (PRESETS, apply_setup, check_setup,
-                                 friendly_tool, humanize_error,
-                                 test_connection)
 from miniagent.runtime import Runtime
-from miniagent import autostart
 from miniagent import db, usage, schedule, changes
 from miniagent import attachments
 from miniagent import deepseek_api
@@ -102,8 +104,20 @@ BLUE_BG = ui_theme.BLUE_BG
 ME_BUBBLE = ui_theme.ME_BUBBLE
 ME_INK = ui_theme.ME_INK
 AGENT_BUBBLE = BG
+CARD_RAISED = ui_theme.CARD_RAISED
+CYAN = ui_theme.CYAN
+CYAN_BG = ui_theme.CYAN_BG
 RED = ui_theme.RED
 RED_BG = ui_theme.RED_BG
+AMBER = ui_theme.AMBER
+AMBER_BG = ui_theme.AMBER_BG
+GREEN = ui_theme.GREEN
+GREEN_BG = ui_theme.GREEN_BG
+CODE_BG = ui_theme.CODE_BG
+CODE_HEADER = ui_theme.CODE_HEADER
+CODE_FG = ui_theme.CODE_FG
+SELECT_BG = ui_theme.SELECT_BG
+SELECT_FG = ui_theme.SELECT_FG
 LINE = ui_theme.LINE
 LINE_SOFT = ui_theme.LINE_SOFT
 FIELD_BG = ui_theme.FIELD_BG
@@ -113,77 +127,19 @@ FONT_TITLE = ui_theme.FONT_TITLE
 FONT_SMALL = ui_theme.FONT_SMALL
 FONT_SMALL_BOLD = ui_theme.FONT_SMALL_BOLD
 FONT_LOGO = ("Microsoft YaHei UI", 12, "bold")
-CONFIRM_TIMEOUT = 90
 POLL_MS = 80
 PAGE_SIZE = 32
 LOG_NAME = "desktop.log"
 
 
-def _window_icon_path() -> Optional[str]:
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(here, "miniagent", "assets", "miniagent.ico"),
-        os.path.join(here, "miniagent.ico"),
-        os.path.join(here, "packaging", "assets", "miniagent.ico"),
-    ]
-    if hasattr(sys, "_MEIPASS"):
-        candidates.insert(0, os.path.join(getattr(sys, "_MEIPASS"), "miniagent", "assets", "miniagent.ico"))
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
-
-
-def _apply_window_icon(win: Any, caption_dark: bool = False) -> None:
-    path = _window_icon_path()
-    if path:
-        try:
-            win.iconbitmap(default=path)
-        except Exception:
-            pass
-    _schedule_caption_style(win, caption_dark)
-
-
-def _colorref(hex_color: str) -> int:
-    h = hex_color.lstrip("#")
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return r | (g << 8) | (b << 16)
-
-
-def _apply_caption_style(win: Any, dark: bool = True) -> None:
-    """用 DWM 属性定制系统标题栏配色；Win7 或不支持该属性的版本自动忽略。"""
-    if not sys.platform.startswith("win"):
-        return
-    try:
-        import ctypes
-        hwnd = ctypes.windll.user32.GetAncestor(win.winfo_id(), 2)
-        if not hwnd:
-            return
-        dwm = ctypes.windll.dwmapi
-
-        def set_attr(attr: int, val: int) -> int:
-            cval = ctypes.c_int(val)
-            return int(dwm.DwmSetWindowAttribute(
-                ctypes.c_void_p(hwnd), ctypes.c_uint(attr),
-                ctypes.byref(cval), ctypes.sizeof(cval)))
-
-        if set_attr(20, 1 if dark else 0) != 0:
-            set_attr(19, 1 if dark else 0)
-        # Win11 22000+：精确指定标题栏底色、文字色与窗口边框色（不支持时返回错误码忽略）
-        set_attr(35, _colorref(SIDE_BG if dark else "#FFFFFF"))
-        set_attr(36, _colorref(SIDE_INK if dark else INK))
-        set_attr(34, _colorref(SIDE_BG if dark else LINE))
-    except Exception:
-        pass
-
-
-def _schedule_caption_style(win: Any, dark: bool = True) -> None:
-    _apply_caption_style(win, dark)
-    for delay in (80, 300):
-        try:
-            win.after(delay, lambda: _apply_caption_style(win, dark))
-        except Exception:
-            pass
+def _sync_theme_globals() -> None:
+    g = globals()
+    for key in ui_theme.PALETTES[ui_theme.current_mode()]:
+        g[key] = getattr(ui_theme, key)
+    g["AGENT_BUBBLE"] = ui_theme.BG
+    g["ME_INK"] = ui_theme.ME_INK
+    g["ME_BUBBLE"] = ui_theme.ME_BUBBLE
+    g["SIDE_W"] = ui_theme.SIDE_W
 
 
 def _setup_ttk_style(root: Any) -> None:
@@ -192,23 +148,34 @@ def _setup_ttk_style(root: Any) -> None:
         style.theme_use("clam")
     except Exception:
         pass
-    style.configure("TScrollbar", gripcount=0, background="#B5CCC6",
-                    troughcolor=BG, bordercolor=BG, lightcolor="#B5CCC6",
-                    darkcolor="#B5CCC6", arrowcolor=BG)
-    style.map("TScrollbar", background=[("active", "#8FB3AB"), ("pressed", "#6E9A92")])
+    scroll = ui_theme.SCROLL
+    scroll_hover = ui_theme.SCROLL_HOVER
+    style.configure("TScrollbar", gripcount=0, background=scroll,
+                    troughcolor=BG, bordercolor=BG, lightcolor=scroll,
+                    darkcolor=scroll, arrowcolor=BG)
+    style.map("TScrollbar", background=[("active", scroll_hover), ("pressed", scroll_hover)])
     style.layout("Vertical.TScrollbar", [
         ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
             ("Vertical.Scrollbar.thumb", {"expand": 1, "sticky": "nswe"})]})])
     style.layout("Horizontal.TScrollbar", [
         ("Horizontal.Scrollbar.trough", {"sticky": "ew", "children": [
             ("Horizontal.Scrollbar.thumb", {"expand": 1, "sticky": "nswe"})]})])
-    style.configure("TCombobox", fieldbackground=CARD, background=CARD, bordercolor=LINE)
-# 顶栏「思考」下拉：显示文字对应配置里的 reasoning_effort 取值。
-EFFORT_CHOICES = [("思考·低", "low"), ("思考·高（默认）", "high"),
-                  ("思考·最强", "max"), ("思考·关闭", "none")]
+    style.configure("TCombobox", fieldbackground=CARD, background=CARD, bordercolor=LINE,
+                    foreground=INK, selectbackground=CARD, selectforeground=INK)
+    style.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=INK,
+                    bordercolor=LINE, lightcolor=CARD, darkcolor=CARD, rowheight=30,
+                    font=FONT_SMALL)
+    style.map("Treeview", background=[("selected", BLUE_BG)], foreground=[("selected", BLUE)])
+    style.configure("Report.Treeview", rowheight=30, font=FONT, foreground=INK,
+                    background=CARD, fieldbackground=CARD, borderwidth=0)
+    style.map("Report.Treeview", background=[("selected", BLUE_BG)], foreground=[("selected", INK)])
+    style.configure("Report.Treeview.Heading", font=FONT_BOLD, foreground=BLUE,
+                    background=FIELD_BG, bordercolor=LINE_SOFT, relief="flat")
+    style.configure("Treeview.Heading", background=FIELD_BG, foreground=MUTED,
+                    bordercolor=LINE, relief="flat", font=FONT_SMALL_BOLD)
 # 权限确认模式（参考 Kimi Code）：每次询问 / 必要时询问 / 完全自动
 PERMISSION_MODES = [("每次询问", "ask"), ("必要时询问", "auto"), ("完全自动", "never")]
-_READ_ONLY_TOOLS = ("read_file", "list_dir", "search_files", "grep_text", "get_time", "recall")
+_READ_ONLY_TOOLS = ("read_file", "list_dir", "search_files", "grep_text", "get_time", "recall", "ask_user_question")
 _DANGEROUS_COMMAND_PATTERNS = [
     r"\brm\s+-[a-z]*[rf]", r"\bdel\s+/", r"\brd\s+/s\b", r"\brmdir\s+/s\b",
     r"\bformat\b", r"\bdiskpart\b", r"\breg\s+(add|delete|import)\b",
@@ -218,10 +185,6 @@ _DANGEROUS_COMMAND_PATTERNS = [
 
 
 # ── 日志与启动引导 ────────────────────────────────────────────
-def _home_dir() -> str:
-    return os.path.join(os.path.expanduser("~"), ".miniagent")
-
-
 def _log_path() -> str:
     return os.path.join(_home_dir(), LOG_NAME)
 
@@ -491,587 +454,12 @@ def _make_runtime(base_dir: str, frozen: bool, home: Optional[str] = None) -> Ru
     return rt
 
 
-class _ProbeConfig(object):
-    """临时配置：允许用向导里「还没保存」的值试连，不改动真实配置。"""
-
-    def __init__(self, base: Config, overrides: Dict[str, Any]):
-        self.base = base
-        self.overrides = dict(overrides or {})
-
-    def get(self, key: str, default: Any = None) -> Any:
-        k = str(key)
-        if k in self.overrides:
-            return self.overrides[k]
-        return self.base.get(k, default)
-
-
-def _preset(preset_id: str) -> Dict[str, Any]:
-    for item in PRESETS:
-        if item["id"] == preset_id:
-            return item
-    return PRESETS[0]
-
-
-def _preset_ids() -> List[str]:
-    return [str(p["id"]) for p in PRESETS]
-
-
 def _brief(text: Any, limit: int = 150) -> str:
     """折叠空白并截断，避免把一大段原始工具输出糊到界面上。"""
     s = " ".join(str(text or "").split())
     if len(s) > limit:
         return s[:limit] + " ..."
     return s
-
-
-def _provider_label(provider: str) -> str:
-    return {"mock": "演示模式", "ollama": "本地模型",
-            "openai_compat": "云端模型"}.get(provider, provider or "未设置")
-
-
-# ── 危险操作确认框（主线程）───────────────────────────────────
-class ConfirmDialog(tk.Toplevel):
-    """允许 / 拒绝；超时自动拒绝。默认按钮是「拒绝」。"""
-
-    def __init__(self, parent: Any, rec: Dict[str, Any], text: str,
-                 on_done: Any, timeout: int = CONFIRM_TIMEOUT):
-        tk.Toplevel.__init__(self, parent)
-        self.rec = rec
-        self.on_done = on_done
-        self.deadline = time.time() + timeout
-        self.after_id: Any = None
-        self.done = False
-
-        title = str(rec.get("title", "需要你确认") or "需要你确认")
-        self.title("MiniAgent · " + title)
-        self.resizable(False, False)
-        self.transient(parent)
-        self.configure(bg=CARD)
-        _apply_window_icon(self)
-
-        head = tk.Frame(self, bg=CARD, padx=24, pady=14)
-        head.pack(fill="x", pady=(8, 0))
-        badge = tk.Frame(head, bg="#FFF7E8", width=42, height=42, highlightthickness=1,
-                         highlightbackground="#F7E2BC")
-        badge.pack_propagate(False)
-        badge.pack(side="left")
-        shield = ui_theme.icon_image("shield", "#D97706", 22)
-        bicon = tk.Label(badge, image=shield, bg="#FFF7E8", bd=0)
-        bicon.image = shield
-        bicon.place(relx=0.5, rely=0.5, anchor="center")
-        titles = tk.Frame(head, bg=CARD)
-        titles.pack(side="left", fill="x", expand=True, padx=(14, 0))
-        tk.Label(titles, text=title, font=("Microsoft YaHei UI", 14, "bold"), bg=CARD, fg=INK,
-                 anchor="w").pack(fill="x")
-        tk.Label(titles, text="这一步会改动电脑或发送内容，核对无误后再允许。",
-                 font=FONT_SMALL, bg=CARD, fg=MUTED, anchor="w").pack(fill="x", pady=(4, 0))
-
-        body = tk.Frame(self, bg=CARD, padx=24)
-        body.pack(fill="both", expand=True)
-
-        lines = str(text or "").splitlines()
-        summary = ""
-        rest = lines
-        if lines and (lines[0].startswith("正在") or lines[0].startswith("新建文件")):
-            summary = lines[0]
-            rest = lines[1:]
-            if lines[0].startswith("新建文件") and rest and rest[0].strip():
-                summary = lines[0] + "  " + rest[0].strip()
-                rest = rest[1:]
-        if summary:
-            tk.Label(body, text=summary, font=("Microsoft YaHei UI", 11, "bold"), bg=CARD, fg=INK, anchor="w",
-                     justify="left", wraplength=540).pack(fill="x", pady=(2, 10))
-        while rest and not rest[0].strip():
-            rest.pop(0)
-        detail_text = "\n".join(rest).strip("\n")
-
-        if detail_text:
-            card = tk.Frame(body, bg="#F7FAF9", highlightthickness=1, highlightbackground=LINE)
-            card.pack(fill="both", expand=True)
-            card.columnconfigure(0, weight=1)
-            card.rowconfigure(0, weight=1)
-            line_count = detail_text.count("\n") + 1
-            detail = tk.Text(card, width=64, height=5, wrap="word",
-                             font=FONT, bg="#F7FAF9", fg=INK, relief="flat", bd=0,
-                             highlightthickness=0, padx=14, pady=10, spacing1=2, spacing3=2)
-            scroll = ttk.Scrollbar(card, orient="vertical", command=detail.yview)
-            detail.grid(row=0, column=0, sticky="nsew")
-            scroll.grid(row=0, column=1, sticky="ns", padx=(0, 2))
-            self._fill_detail(detail, detail_text)
-            self._detail_line_count = line_count
-            def update_scroll(first, last):
-                scroll.set(first, last)
-                if float(first) == 0 and float(last) == 1:
-                    scroll.grid_remove()
-                else:
-                    scroll.grid()
-            detail.configure(yscrollcommand=update_scroll)
-            detail.configure(state="disabled")
-            self._detail = detail
-
-        self.remember = tk.BooleanVar(value=False)
-        if rec.get("can_remember"):
-            tk.Checkbutton(body, text="本次对话内允许相同的联网请求", variable=self.remember,
-                           bg=CARD, fg=INK, activebackground=CARD, activeforeground=INK,
-                           selectcolor=BLUE_BG, font=FONT_SMALL, highlightthickness=0, bd=0,
-                           cursor="hand2").pack(anchor="w", pady=(12, 0))
-
-        notice = str(rec.get("notice",
-                             "写文件、执行命令、运行代码可能会改动你的电脑。不确定就选拒绝。") or "")
-        if notice:
-            strip = tk.Frame(body, bg="#FFFBEB", highlightthickness=1,
-                             highlightbackground="#FDE68A")
-            strip.pack(fill="x", pady=(12, 0))
-            tk.Label(strip, text=notice, font=FONT_SMALL, bg="#FFFBEB", fg="#92400E",
-                     anchor="w", justify="left", wraplength=530, padx=12, pady=8).pack(fill="x")
-
-        foot = tk.Frame(self, bg=CARD, padx=24, pady=18)
-        foot.pack(fill="x")
-        self.decline = str(rec.get("decline", "拒绝") or "拒绝")
-        self.count_var = tk.StringVar()
-        self.count_label = tk.Label(foot, textvariable=self.count_var, font=FONT_SMALL,
-                                    bg=CARD, fg="#A56A18", anchor="w")
-        self.count_label.pack(side="left")
-
-        row = tk.Frame(foot, bg=CARD)
-        row.pack(side="right")
-        self.decline_btn = self._make_button(row, self.decline, False,
-                                             lambda: self._finish(False))
-        self.decline_btn.pack(side="left", padx=(0, 10))
-        self.accept_btn = self._make_button(row, str(rec.get("accept", "允许一次") or "允许一次"),
-                                            True, lambda: self._finish(True))
-        self.accept_btn.pack(side="left")
-
-        self.protocol("WM_DELETE_WINDOW", lambda: self._finish(False))
-        self.bind("<Escape>", lambda e: self._finish(False))
-        self.bind("<Return>", lambda e: self._finish(False))
-        self._center(parent)
-        self.after_idle(self._fit_detail_height)
-        try:
-            self.focus_set()
-        except Exception:
-            pass
-        try:
-            self.grab_set()
-        except Exception:
-            pass
-        self._tick()
-
-    def _fit_detail_height(self) -> None:
-        if not hasattr(self, "_detail") or self.done:
-            return
-        try:
-            if not self.winfo_exists():
-                return
-            self.update_idletasks()
-            detail = self._detail
-            counted = detail.count("1.0", "end lineend", "update", "displaylines")
-            disp_lines = counted[0] if isinstance(counted, (tuple, list)) else counted
-            detail.configure(height=max(3, min(12, int(disp_lines or 6) + 1)))
-            self.update_idletasks()
-            self._center(self.master)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _make_button(parent: Any, text: str, primary: bool, command: Any) -> Any:
-        if primary:
-            return ui_theme.flat_button(parent, text, command, bg=BLUE, fg="#FFFFFF",
-                                        hover_bg=ui_theme.BLUE_HOVER, font=FONT_BOLD,
-                                        padx=20, pady=7)
-        return ui_theme.flat_button(parent, text, command, bg=CARD, fg=INK,
-                                    hover_bg=FIELD_BG, border=LINE, font=FONT,
-                                    padx=20, pady=7)
-
-    @staticmethod
-    def _fill_detail(widget: Any, text: str) -> None:
-        widget.tag_config("meta", font=FONT_SMALL, foreground=MUTED)
-        widget.tag_config("code", font=("Consolas", 10), foreground="#115E59",
-                          background="")
-        widget.tag_config("note", font=FONT_SMALL, foreground="#B45309")
-        depth = 0
-        lines = text.split("\n")
-        for idx, line in enumerate(lines):
-            stripped = line.strip()
-            opens = line.count("{") + line.count("[")
-            closes = line.count("}") + line.count("]")
-            tags = ()
-            if opens or closes:
-                tags = ("code",)
-                depth = max(0, depth + opens - closes)
-            elif depth > 0:
-                tags = ("code",)
-            elif stripped.startswith(("工具：", "工作目录：", "内容预览")):
-                tags = ("meta",)
-            elif "可能随对话发送" in line or stripped.startswith(("（", "(")):
-                tags = ("note",)
-            widget.insert("end", line, tags)
-            if idx < len(lines) - 1:
-                widget.insert("end", "\n", tags)
-
-    def _center(self, parent: Any) -> None:
-        try:
-            self.update_idletasks()
-            width = self.winfo_reqwidth()
-            height = self.winfo_reqheight()
-            try:
-                px, py = parent.winfo_rootx(), parent.winfo_rooty()
-                pw, ph = parent.winfo_width(), parent.winfo_height()
-            except Exception:
-                px = py = pw = ph = 0
-            if pw > 1 and ph > 1:
-                x = max(0, px + (pw - width) // 2)
-                y = max(0, py + (ph - height) // 3)
-            else:
-                x = max(0, (self.winfo_screenwidth() - width) // 2)
-                y = max(0, (self.winfo_screenheight() - height) // 3)
-            self.geometry("+%d+%d" % (x, y))
-        except Exception:
-            pass
-
-    def _tick(self) -> None:
-        if self.done:
-            return
-        left = int(self.deadline - time.time() + 0.999)
-        if left <= 0:
-            self._finish(False)
-            return
-        self.count_var.set("%d 秒后自动%s" % (left, self.decline))
-        try:
-            self.count_label.configure(fg=RED if left <= 10 else "#A56A18")
-        except Exception:
-            pass
-        self.after_id = self.after(1000, self._tick)
-
-    def _finish(self, allow: bool) -> None:
-        if self.done:
-            return
-        self.done = True
-        self.rec["remember"] = bool(allow and self.remember.get())
-        self.rec["allow"] = bool(allow)
-        self.rec["event"].set()
-        if self.after_id is not None:
-            try:
-                self.after_cancel(self.after_id)
-            except Exception:
-                pass
-        try:
-            self.grab_release()
-        except Exception:
-            pass
-        try:
-            self.destroy()
-        except Exception:
-            pass
-        if self.on_done:
-            try:
-                self.on_done(self.rec)
-            except Exception:
-                pass
-
-
-# ── 设置向导（首次打开 / 右上角「设置」）───────────────────────
-class SetupWizard(tk.Toplevel):
-    """首次启动直接配置模型，日常设置按需创建各分栏。"""
-
-    def __init__(self, parent: Any, app: "DesktopApp", first_run: bool = False):
-        tk.Toplevel.__init__(self, parent)
-        self.app = app
-        self.first_run = first_run
-        self.test_result: Optional[Dict[str, Any]] = None
-        cfg = app.rt.cfg
-        state = check_setup(cfg)
-
-        self.preset_var = tk.StringVar(value="cloud")
-        self.model_var = tk.StringVar(value=str(cfg.get("model", "") or ""))
-        self.base_var = tk.StringVar(value=str(cfg.get("api_base", "") or ""))
-        self.key_var = tk.StringVar(value="")
-
-        self.title("设置 · MiniAgent")
-        self.transient(parent)
-        self.configure(bg=CARD)
-        _apply_window_icon(self)
-
-        self.pages = {}
-        self.nav = {}
-        self.active_page = ""
-        if not first_run:
-            self._build_navigation()
-        page_bg = CARD if not first_run else BG
-        outer = tk.Frame(self, bg=page_bg, padx=24, pady=20)
-        self.pages["model"] = outer
-        outer.pack(fill="both", expand=True)
-        tk.Label(outer, text="配置 DeepSeek 模型" if first_run else "模型服务",
-                 font=ui_theme.SETTINGS_TITLE, bg=page_bg, fg=INK,
-                 anchor="w").pack(fill="x")
-        tk.Label(outer, text="填入 DeepSeek API Key 即可开始对话。" if first_run else "配置对话使用的模型和服务地址，保存后立即生效。",
-                 font=FONT_SMALL, bg=page_bg, fg=MUTED, anchor="w",
-                 justify="left").pack(fill="x", pady=(5, 14))
-
-        card = tk.Frame(outer, bg="#F0F9F6", padx=14, pady=11, highlightthickness=1,
-                        highlightbackground="#D5ECE6")
-        card.pack(fill="x", pady=(0, 16))
-        cicon = tk.Label(card, image=ui_theme.icon_image("sparkle", BLUE, 18), bg="#F0F9F6")
-        cicon.pack(side="left", anchor="n", pady=2)
-        ctext = tk.Frame(card, bg="#F0F9F6")
-        ctext.pack(side="left", fill="x", expand=True, padx=(10, 0))
-        tk.Label(ctext, text="云端模型 · DeepSeek", font=FONT_BOLD, bg="#F0F9F6", fg=BLUE,
-                 anchor="w").pack(fill="x")
-        tk.Label(ctext, text="使用 DeepSeek 官方接口，默认模型 deepseek-flash。",
-                 font=FONT_SMALL, bg="#F0F9F6", fg=MUTED, anchor="w").pack(fill="x", pady=(2, 0))
-
-        detail = tk.Frame(outer, bg=CARD, padx=16, pady=10, highlightthickness=1, highlightbackground=LINE)
-        detail.pack(fill="x")
-        detail.columnconfigure(1, weight=1)
-
-        rows = (("模型名", self.model_var, ""), ("服务地址", self.base_var, ""),
-                ("API Key", self.key_var, "*"))
-        for r, (label_text, var, show) in enumerate(rows):
-            tk.Label(detail, text=label_text, font=FONT_SMALL, bg=CARD, fg=INK, anchor="e", width=11).grid(
-                row=r, column=0, sticky="e", pady=6)
-            bf = ui_theme.BorderedField(detail, var, width=30, show=show, font=FONT_SMALL)
-            bf.frame.grid(row=r, column=1, sticky="ew", pady=6, padx=(12, 0))
-            if show == "*":
-                self.key_entry = bf.entry
-                def reveal():
-                    hidden = bool(self.key_entry.cget("show"))
-                    self.key_entry.configure(show="" if hidden else "*")
-                    visibility.configure(text="隐藏" if hidden else "显示")
-                self.key_visibility = visibility = ui_theme.flat_button(bf.frame, "显示", reveal, fg=BLUE)
-                visibility.pack(side="right", before=bf.entry)
-
-        self.key_hint = tk.StringVar()
-        if state.get("api_key_set"):
-            self.key_hint.set("已保存过 Key，留空表示不修改，界面不会显示完整内容。")
-        else:
-            self.key_hint.set("Key 只保存在你自己的用户目录里，不会写进项目文件夹，可在 platform.deepseek.com 申请。")
-        tk.Label(detail, textvariable=self.key_hint, font=FONT_SMALL, bg=CARD,
-                 fg=MUTED, anchor="w", justify="left", wraplength=430).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
-
-        buttons = tk.Frame(outer, bg=page_bg)
-        buttons.pack(fill="x", side="bottom", pady=(18, 2))
-        self.test_btn = ui_theme.settings_button(buttons, "测试连接", self._on_test)
-        self.test_btn.pack(side="left")
-        ui_theme.settings_button(buttons, "保存并开始" if first_run else "保存设置",
-                                 self._on_save, True).pack(side="right")
-
-
-        # 首次打开（或从没设置过）直接填好 DeepSeek 默认值；老用户保留当前模型设置。
-        never = not bool(cfg.get("onboarding.done", False))
-        self._apply_preset_fields(reset=bool(first_run or never))
-
-        # 按实际内容定高，避免不同电脑字体/缩放下把底部按钮裁掉
-        self.update_idletasks()
-        width = min(self.winfo_screenwidth() - 24, max(560 if first_run else 886, self.winfo_reqwidth()))
-        height = max(0 if first_run else 530, self.winfo_reqheight())
-        try:
-            screen_h = self.winfo_screenheight()
-            if height > screen_h - 80:
-                height = max(320, screen_h - 80)
-        except Exception:
-            pass
-        try:
-            px = parent.winfo_rootx()
-            py = parent.winfo_rooty()
-            pw = parent.winfo_width()
-            ph = parent.winfo_height()
-            if pw > 1 and ph > 1:
-                x = px + max(0, (pw - width) // 2)
-                y = py + max(0, (ph - height) // 2)
-                self.geometry("%dx%d+%d+%d" % (width, height, max(0, x), max(0, y)))
-            else:
-                self.geometry("%dx%d" % (width, height))
-        except Exception:
-            self.geometry("%dx%d" % (width, height))
-        self.minsize(min(width, 810) if not first_run else width, height)
-        self.resizable(True, True)
-
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        try:
-            self.grab_set()
-        except Exception:
-            pass
-        self.lift()
-        self.focus_force()
-
-    def _build_navigation(self):
-        rail_bg = ui_theme.NAV_BG
-        rail = tk.Frame(self, bg=rail_bg, width=172)
-        rail.pack(side="left", fill="y")
-        rail.pack_propagate(False)
-        tk.Frame(self, width=1, bg=LINE).pack(side="left", fill="y")
-        brand_row = tk.Frame(rail, bg=rail_bg)
-        brand_row.pack(fill="x", padx=16, pady=(20, 22))
-        tk.Label(brand_row, image=ui_theme.logo_image(32), bg=rail_bg).pack(side="left")
-        tk.Label(brand_row, text="设置", font=("Microsoft YaHei UI", 13, "bold"),
-                 bg=rail_bg, fg=INK, anchor="w").pack(side="left", padx=(8, 0))
-        for key, title in (("general", "通用"), ("model", "模型服务"), ("skills", "技能管理")):
-            if key == "skills":
-                tk.Frame(rail, height=1, bg=LINE).pack(fill="x", padx=14, pady=10)
-                tk.Label(rail, text="扩展", font=FONT_SMALL, bg=rail_bg, fg=MUTED,
-                         anchor="w").pack(fill="x", padx=18, pady=(2, 5))
-            holder = tk.Frame(rail, bg=rail_bg, padx=0)
-            holder.pack(fill="x", padx=9, pady=2)
-            icon = {"general": "gear", "model": "chip", "skills": "sparkle"}[key]
-            btn = tk.Button(holder, text="  " + title, anchor="w", font=FONT, relief="flat",
-                            image=ui_theme.icon_image(icon, BLUE, 16), compound="left",
-                            bd=0, padx=10, pady=8, cursor="hand2", activebackground=BLUE_BG,
-                            activeforeground=BLUE, highlightthickness=0,
-                            bg=rail_bg, fg=INK, command=lambda k=key: self.select_page(k))
-            btn.pack(fill="x", padx=(3, 0))
-            btn.bind("<Enter>", lambda e, b=btn, k=key: b.configure(
-                bg=ui_theme.NAV_ACTIVE if k == self.active_page else "#E4EFEB"))
-            btn.bind("<Leave>", lambda e, b=btn, k=key: b.configure(
-                bg=ui_theme.NAV_ACTIVE if k == self.active_page else rail_bg))
-            self.nav[key] = btn
-        close_btn = tk.Button(rail, text="  关闭设置", command=self._close, font=FONT_SMALL,
-                              relief="flat", bg=rail_bg, fg=MUTED, cursor="hand2",
-                              anchor="w", padx=10, pady=7, activebackground="#EBF3F1")
-        close_btn.pack(side="bottom", fill="x", padx=9, pady=14)
-        self._select_initial = "model"
-
-    def select_page(self, key):
-        if self.first_run or key not in self.nav:
-            return
-        if key == "skills" and self.app.busy:
-            messagebox.showinfo("技能管理", "请等待当前任务结束后管理技能。", parent=self)
-            return
-        if key not in self.pages:
-            page = tk.Frame(self, bg=CARD, padx=24, pady=20)
-            if key == "skills":
-                from miniagent.skill_panel import SkillPanel
-                self.skill_panel = SkillPanel(self.app, page)
-            else:
-                self._general(page)
-            self.pages[key] = page
-        for name, page in self.pages.items():
-            if name != key:
-                page.pack_forget()
-        if key != "model":
-            self.key_entry.configure(show="*")
-            self.key_visibility.configure(text="显示")
-        self.pages[key].pack(fill="both", expand=True)
-        self.active_page = key
-        for name, button in self.nav.items():
-            button.master.configure(bg=BLUE if name == key else ui_theme.NAV_BG)
-            button.configure(bg=ui_theme.NAV_ACTIVE if name == key else ui_theme.NAV_BG,
-                             fg=BLUE if name == key else INK,
-                             font=FONT_BOLD if name == key else FONT)
-
-    def _general(self, page):
-        tk.Label(page, text="通用", font=ui_theme.SETTINGS_TITLE, bg=CARD, fg=INK).pack(anchor="w")
-        tk.Label(page, text="设置启动方式，查看常用快捷键。", font=FONT_SMALL,
-                 bg=CARD, fg=MUTED).pack(anchor="w", pady=(5, 14))
-        row = tk.Frame(page, bg=CARD, padx=16, pady=8, highlightthickness=1, highlightbackground=LINE)
-        row.pack(fill="x", pady=(0, 16))
-        tk.Label(row, text="登录 Windows 后自动启动", bg=CARD, fg=INK, font=FONT_SMALL).pack(side="left")
-        def update_label():
-            try:
-                control = ui_theme.settings_switch(row, autostart.is_enabled(), toggle)
-            except Exception:
-                control = ui_theme.flat_button(row, "状态未知，重试", update_label)
-            for old in row.winfo_children()[1:-1]:
-                old.destroy()
-            control.pack(side="right")
-
-        def toggle():
-            try:
-                autostart.toggle()
-            except Exception as exc:
-                messagebox.showerror("切换开机自启失败", str(exc), parent=self)
-            update_label()
-
-        update_label()
-        page = tk.Frame(page, bg=CARD, padx=16, pady=12, highlightthickness=1, highlightbackground=LINE)
-        page.pack(fill="x")
-        tk.Label(page, text="快捷键", bg=CARD, fg=INK, font=FONT_BOLD).pack(anchor="w", pady=(0, 8))
-        for text, shortcut in (("快捷操作与技能", "/"), ("发送消息", "Enter"),
-                               ("输入换行", "Shift + Enter"), ("新建对话", "Ctrl + N"),
-                               ("搜索对话", "Ctrl + F"), ("粘贴图片", "Ctrl + V")):
-            line = tk.Frame(page, bg=CARD)
-            line.pack(fill="x", pady=4)
-            tk.Label(line, text=text, bg=CARD, fg=INK, font=FONT_SMALL).pack(side="left")
-            tk.Label(line, text=shortcut, bg=FIELD_BG, padx=10, pady=2, fg=MUTED,
-                     font=("Consolas", 9)).pack(side="right")
-
-    # ── 表单 ──
-    def _apply_preset_fields(self, reset: bool) -> None:
-        item = _preset("cloud")
-        conf = item["config"]
-        if reset:
-            self.model_var.set(str(conf.get("model", "") or ""))
-            self.base_var.set(str(conf.get("api_base", "") or ""))
-            self.key_var.set("")
-        self.key_entry.configure(state="normal")
-
-    def _payload(self) -> Dict[str, str]:
-        return {
-            "preset": "cloud",
-            "model": self.model_var.get().strip(),
-            "api_base": self.base_var.get().strip(),
-            "api_key": self.key_var.get().strip(),
-        }
-
-    def _probe_payload(self) -> Dict[str, str]:
-        data = self._payload()
-        data["provider"] = "openai_compat"
-        return data
-
-    # ── 按钮 ──
-    def _on_test(self) -> None:
-        probe = _ProbeConfig(self.app.rt.cfg, self._probe_payload())
-        self.test_result = None
-        self.test_btn.configure(state="disabled", text="测试中…")
-
-        def work() -> None:
-            try:
-                self.test_result = test_connection(probe, timeout=5)
-            except Exception as exc:
-                self.test_result = {"ok": False, "message": str(exc)}
-
-        threading.Thread(target=work, daemon=True).start()
-        self.after(120, self._poll_test)
-
-    def _poll_test(self) -> None:
-        if not self.winfo_exists():
-            return
-        if self.test_result is None:
-            self.after(120, self._poll_test)
-            return
-        result = self.test_result
-        self.test_btn.configure(state="normal", text="测试连接")
-        title = "连上了" if result.get("ok") else "没连上"
-        messagebox.showinfo(title, str(result.get("message", "") or ""), parent=self)
-
-    def _on_save(self) -> None:
-        if hasattr(self, "skill_panel") and self.skill_panel.dirty():
-            return
-        result = apply_setup(self.app.rt.cfg, self._payload())
-        if not result.get("ok"):
-            messagebox.showerror("设置没保存", str(result.get("message", "") or ""),
-                                 parent=self)
-            return
-        self.app.after_setup(result)
-        self._close(checked=True)
-
-    def _close(self, checked=False) -> None:
-        if not checked and hasattr(self, "skill_panel") and self.skill_panel.dirty():
-            return
-        if getattr(self, "first_run", False) and not check_setup(self.app.rt.cfg).get("configured"):
-            try:
-                self.app._append_hint("还没有保存 API Key，点左下角「设置」可以继续配置。")
-            except Exception:
-                pass
-        try:
-            self.grab_release()
-        except Exception:
-            pass
-        try:
-            self.destroy()
-        except Exception:
-            pass
-        self.app.on_wizard_closed()
 
 
 # ── 主窗口 ──────────────────────────────────────────────────
@@ -1084,12 +472,13 @@ class DesktopApp(object):
         self.events: "queue.Queue" = queue.Queue()
         self.pending_confirms: List[Dict[str, Any]] = []
         self.confirm_dialog: Any = None
+        self.question_dialog: Any = None
+        self._recent_model_ids: List[str] = []
         self.wizard: Any = None
         self.busy = False
         self.closing = False
         self.tray = None
         self.tray_hidden = False
-        self.close_to_tray = False
         self.deferred_confirm = None
         self.stop_requested = threading.Event()
         self.session_grants = set()
@@ -1131,11 +520,14 @@ class DesktopApp(object):
         saved_perm = str(self.rt.cfg.get("permission_mode", "ask") or "ask")
         self.permission_mode = saved_perm if saved_perm in ("ask", "auto", "never") else "ask"
 
+        self.theme_mode = ui_theme.set_mode(
+            str(self.rt.cfg.get("ui_theme_mode", ui_theme.MODE_DARK) or ui_theme.MODE_DARK))
+        _sync_theme_globals()
         root.title(APP_TITLE)
         root.geometry("%dx%d" % (WIN_W, WIN_H))
         root.minsize(880, 600)
         root.configure(bg=BG)
-        _apply_window_icon(root, caption_dark=True)
+        _apply_window_icon(root)
         _setup_ttk_style(root)
         self._session_items = {}
         self._project_items = {}
@@ -1143,6 +535,8 @@ class DesktopApp(object):
         self._group_limits: Dict[str, int] = {}
         self._group_lookup: Dict[str, Dict[str, Any]] = {}
         self._sidebar_mode = "grouped"
+        self._show_archived = False
+        self._auto_loading_more = False
         self._menu_open_key: Optional[str] = None
         self._section_title_var = tk.StringVar(value="项目")
         self._side_measure_font = tkfont.Font(root=root, font=FONT)
@@ -1155,6 +549,7 @@ class DesktopApp(object):
         self.current_sid: Optional[str] = (
             _sessions[0]["id"] if _sessions else db.create_session("新的对话"))
         self._build_ui()
+        self._attach_ask_handler()
         self._load_session(self.current_sid, silent=True)
         self._wire_agent()
         self._set_status("")
@@ -1178,32 +573,32 @@ class DesktopApp(object):
         side.rowconfigure(2, weight=1)
 
         actions = tk.Frame(side, bg=SIDE_BG)
-        actions.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        actions.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
 
-        new_wrap = tk.Frame(actions, bg=SIDE_CARD, cursor="hand2",
-                            highlightthickness=1, highlightbackground="#2A4D47")
-        new_wrap.pack(fill="x", pady=(0, 9))
-        plus_img = ui_theme.icon_image("plus", ui_theme.SIDE_ACCENT_SOFT, 15)
+        new_wrap = tk.Frame(actions, bg=BLUE, cursor="hand2",
+                            highlightthickness=1, highlightbackground=BLUE)
+        new_wrap.pack(fill="x", pady=(0, 8))
+        plus_img = ui_theme.icon_image("plus", "#FFFFFF", 15)
         new_btn = tk.Button(new_wrap, text="  新建会话", image=plus_img, compound="left",
-                            font=FONT, bg=SIDE_CARD, fg=SIDE_INK,
-                            activebackground=SIDE_HOVER, activeforeground=SIDE_INK,
+                            font=FONT_BOLD, bg=BLUE, fg="#FFFFFF",
+                            activebackground=ui_theme.BLUE_HOVER, activeforeground="#FFFFFF",
                             relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-                            padx=11, pady=7, anchor="w", command=lambda: self.new_chat())
+                            padx=11, pady=8, anchor="w", command=lambda: self.new_chat())
         new_btn.pack(side="left", fill="x", expand=True)
         new_key = tk.Label(new_wrap, text="Ctrl N", font=("Consolas", 8),
-                           bg=SIDE_CARD, fg=SIDE_FAINT, cursor="hand2")
+                           bg=BLUE, fg="#EDE9FE", cursor="hand2")
         new_key.pack(side="right", padx=(0, 11))
 
         def new_enter(event: Any = None) -> None:
             for w in (new_wrap, new_btn, new_key):
-                w.configure(bg=SIDE_HOVER)
-            new_wrap.configure(highlightbackground=SIDE_ACCENT)
+                w.configure(bg=ui_theme.BLUE_HOVER)
+            new_wrap.configure(highlightbackground=ui_theme.BLUE_HOVER)
 
         def new_leave(event: Any = None) -> None:
             if not _pointer_in(new_wrap):
                 for w in (new_wrap, new_btn, new_key):
-                    w.configure(bg=SIDE_CARD)
-                new_wrap.configure(highlightbackground="#2A4D47")
+                    w.configure(bg=BLUE)
+                new_wrap.configure(highlightbackground=BLUE)
 
         for w in (new_wrap, new_btn, new_key):
             w.bind("<Enter>", new_enter)
@@ -1212,11 +607,13 @@ class DesktopApp(object):
             w.bind("<Button-1>", lambda event: self.new_chat())
         _Tooltip(new_btn, "在当前项目新建会话（Ctrl+N）")
         ui_theme.flat_button(actions, "任务中心", self.open_tasks, bg=SIDE_CARD,
-                             fg=SIDE_INK, hover_bg=SIDE_HOVER, font=FONT).pack(
+                             fg=SIDE_DIM, hover_bg=SIDE_HOVER, border=SIDE_LINE,
+                             font=FONT_SMALL, padx=10, pady=5,
+                             icon=ui_theme.icon_image("list", SIDE_DIM, 14)).pack(
                                  fill="x", pady=(0, 8))
 
-        search = tk.Frame(actions, bg=SIDE_CARD, padx=9, pady=5, cursor="xterm",
-                          highlightthickness=1, highlightbackground=SIDE_CARD)
+        search = tk.Frame(actions, bg=SIDE_CARD, padx=9, pady=6, cursor="xterm",
+                          highlightthickness=1, highlightbackground=SIDE_LINE, highlightcolor=SIDE_ACCENT)
         search.pack(fill="x")
         glass = tk.Label(search, image=ui_theme.icon_image("search", SIDE_DIM, 14),
                          bg=SIDE_CARD, bd=0)
@@ -1249,7 +646,7 @@ class DesktopApp(object):
         def search_focus(active: bool) -> None:
             nonlocal focused
             focused = active
-            search.configure(highlightbackground=SIDE_ACCENT if active else SIDE_CARD)
+            search.configure(highlightbackground=BLUE if active else LINE)
             _sync_ph()
 
         field.bind("<FocusIn>", lambda event: search_focus(True))
@@ -1269,7 +666,7 @@ class DesktopApp(object):
         root.bind("<Control-n>", self._shortcut_new_chat)
 
         sec_bar = tk.Frame(side, bg=SIDE_BG)
-        sec_bar.grid(row=1, column=0, sticky="ew", padx=(18, 10), pady=(10, 4))
+        sec_bar.grid(row=1, column=0, sticky="ew", padx=(20, 10), pady=(12, 4))
         tk.Label(sec_bar, textvariable=self._section_title_var, font=FONT_SMALL,
                  bg=SIDE_BG, fg=SIDE_FAINT, anchor="w").pack(side="left")
         add_proj_btn = tk.Button(sec_bar, text="", image=ui_theme.icon_image("plus", SIDE_DIM, 14),
@@ -1316,7 +713,7 @@ class DesktopApp(object):
         self._build_usage(foot)
 
         set_wrap = tk.Frame(foot, bg=SIDE_CARD, cursor="hand2",
-                            highlightthickness=1, highlightbackground="#284742")
+                            highlightthickness=1, highlightbackground=SIDE_LINE)
         set_wrap.pack(fill="x", pady=(2, 9))
         gear_img = ui_theme.icon_image("gear", SIDE_DIM, 15)
         set_btn = tk.Button(set_wrap, text="  设置", image=gear_img, compound="left",
@@ -1332,20 +729,20 @@ class DesktopApp(object):
         def set_enter(event: Any = None) -> None:
             for w in (set_wrap, set_btn, set_arrow):
                 w.configure(bg=SIDE_HOVER)
-            set_wrap.configure(highlightbackground=SIDE_ACCENT)
+            set_wrap.configure(highlightbackground=BLUE)
 
         def set_leave(event: Any = None) -> None:
             if not _pointer_in(set_wrap):
                 for w in (set_wrap, set_btn, set_arrow):
                     w.configure(bg=SIDE_CARD)
-                set_wrap.configure(highlightbackground="#284742")
+                set_wrap.configure(highlightbackground=SIDE_LINE)
 
         for w in (set_wrap, set_btn, set_arrow):
             w.bind("<Enter>", set_enter)
             w.bind("<Leave>", set_leave)
         for w in (set_wrap, set_arrow):
             w.bind("<Button-1>", lambda event: self.open_settings())
-        _Tooltip(set_btn, "通用、模型服务与技能管理")
+        _Tooltip(set_btn, "外观、通用、模型服务与技能管理")
 
         self.balance_label = tk.Label(foot, textvariable=self.balance_var, font=FONT_SMALL,
                                       bg=SIDE_BG, fg=SIDE_DIM, anchor="w", cursor="hand2",
@@ -1359,7 +756,7 @@ class DesktopApp(object):
         status_row = tk.Frame(foot, bg=SIDE_BG)
         status_row.pack(fill="x", anchor="w", pady=(1, 0))
         tk.Label(status_row, text="●", font=("Microsoft YaHei UI", 7),
-                 bg=SIDE_BG, fg=SIDE_ACCENT).pack(side="left", padx=(3, 6), anchor="n", pady=(2, 0))
+                 bg=SIDE_BG, fg=GREEN).pack(side="left", padx=(3, 6), anchor="n", pady=(2, 0))
         tk.Label(status_row, textvariable=self.status_var, font=FONT_SMALL, bg=SIDE_BG,
                  fg=SIDE_DIM, anchor="w", justify="left", wraplength=SIDE_W - 48).pack(
                      side="left", fill="x", expand=True)
@@ -1374,32 +771,32 @@ class DesktopApp(object):
         main.rowconfigure(2, weight=0)
 
         # 顶栏
-        top = tk.Frame(main, bg=CARD, padx=22, pady=10)
+        top = tk.Frame(main, bg=BG, padx=26, pady=10)
         top.grid(row=0, column=0, sticky="ew")
         self.top_bar = top
-        self._title_font = tkfont.Font(root=root, font=("Microsoft YaHei UI", 12, "bold"))
+        self._title_font = tkfont.Font(root=root, font=("Microsoft YaHei UI", 13, "bold"))
         self._bubble_font = tkfont.Font(root=root, font=("Microsoft YaHei UI", 11))
 
-        tbox = tk.Frame(top, bg=CARD)
+        tbox = tk.Frame(top, bg=BG)
         tbox.pack(side="left", fill="x", expand=True)
         self.title_label = tk.Label(tbox, textvariable=self.title_var,
-                                    font=("Microsoft YaHei UI", 12, "bold"), bg=CARD,
+                                    font=("Microsoft YaHei UI", 13, "bold"), bg=BG,
                                     fg=INK, anchor="w")
         self.title_label.pack(fill="x")
-        ws_row = tk.Frame(tbox, bg=CARD)
+        ws_row = tk.Frame(tbox, bg=BG)
         ws_row.pack(fill="x", pady=(3, 0))
         self._ws_icon = ui_theme.icon_image("folder", FAINT, 12)
-        tk.Label(ws_row, image=self._ws_icon, bg=CARD).pack(side="left", padx=(1, 5))
+        tk.Label(ws_row, image=self._ws_icon, bg=BG).pack(side="left", padx=(1, 5))
         self.workspace_var = tk.StringVar()
         ws_lbl = tk.Label(ws_row, textvariable=self.workspace_var, anchor="w", font=FONT_SMALL,
-                          bg=CARD, fg=MUTED, cursor="hand2")
+                          bg=BG, fg=MUTED, cursor="hand2")
         ws_lbl.pack(side="left", fill="x", expand=True)
         ws_lbl.bind("<Button-1>", lambda e: self.choose_workspace())
         ws_lbl.bind("<Enter>", lambda e: ws_lbl.configure(fg=BLUE))
         ws_lbl.bind("<Leave>", lambda e: ws_lbl.configure(fg=MUTED))
         _Tooltip(ws_lbl, "点击切换工作目录")
 
-        right_top = tk.Frame(top, bg=CARD)
+        right_top = tk.Frame(top, bg=BG)
         right_top.pack(side="right")
 
         def _effort_short(text: str) -> str:
@@ -1420,19 +817,18 @@ class DesktopApp(object):
         self.effort_picker = ui_theme.CapsulePicker(
             right_top, self.effort_box, _effort_short,
             on_change=lambda idx: self._on_effort_pick(None),
-            bg=CARD, border=LINE, hover_bg="#F0F8F5")
-        self.effort_picker.wrap.pack(side="left", padx=(0, 8))
+            bg=CARD, border=LINE, hover_bg=FIELD_BG, fg=INK)
+
         self.model_picker = ui_theme.CapsulePicker(
             right_top, self.model_box, lambda s: s or "选择模型",
             on_change=lambda idx: self._on_model_pick(None),
-            bg=CARD, border=LINE, hover_bg="#F0F8F5")
-        self.model_picker.wrap.pack(side="left")
-
+            bg=CARD, border=LINE, hover_bg=FIELD_BG, fg=INK)
         more_btn = ui_theme.flat_button(right_top, "", lambda: self._open_more_menu(more_btn),
                                         bg=CARD, fg=MUTED, hover_bg=FIELD_BG,
-                                        border=CARD, hover_border=LINE, padx=7, pady=4,
+                                        border=LINE, hover_border=BLUE, padx=7, pady=4,
                                         icon=ui_theme.icon_image("dots", MUTED, 15))
-        more_btn.pack(side="left", padx=(6, 0))
+        more_btn.pack(side="left")
+        self.more_btn = more_btn
         _Tooltip(more_btn, "更多操作")
 
         top.bind("<Configure>", self._on_top_resize)
@@ -1440,12 +836,13 @@ class DesktopApp(object):
         tk.Frame(main, height=1, bg=LINE).grid(row=0, column=0, sticky="sew")
 
         # 底部输入卡片
-        bottom = tk.Frame(main, bg=BG, padx=22, pady=8)
+        bottom = tk.Frame(main, bg=BG, padx=30, pady=8)
         bottom.grid(row=2, column=0, sticky="ew")
-        inp_card = self.inp_card = tk.Frame(bottom, bg=CARD, highlightbackground="#D2E0DD",
-                                            highlightcolor="#D2E0DD",
+        inp_card = self.inp_card = tk.Frame(bottom, bg=CARD, highlightbackground=LINE,
+                                            highlightcolor=BLUE,
                                             highlightthickness=1, bd=0)
         inp_card.pack(fill="x")
+        ui_theme.gradient_bar(inp_card, height=2).pack(side="top", fill="x")
         self.attach_bar = tk.Frame(inp_card, bg=CARD)
         self.attach_bar.pack(side="top", fill="x")
         self.input = tk.Text(inp_card, width=1, height=2, wrap="word",
@@ -1456,7 +853,7 @@ class DesktopApp(object):
         self.input.bind("<Control-v>", self._paste_image)
         self.input.bind("<Control-V>", self._paste_image)
         self.input.bind("<FocusIn>", lambda e: inp_card.configure(highlightbackground=BLUE, highlightcolor=BLUE))
-        self.input.bind("<FocusOut>", lambda e: inp_card.configure(highlightbackground="#D2E0DD", highlightcolor="#D2E0DD"))
+        self.input.bind("<FocusOut>", lambda e: inp_card.configure(highlightbackground=LINE, highlightcolor=BLUE))
         self.input.bind("<KeyRelease>", lambda e: self._auto_grow_input(), add="+")
         self.input.bind("<Configure>", lambda e: self._auto_grow_input(), add="+")
         self.input.bind("<<Modified>>", lambda e: self._sync_input_ph(), add="+")
@@ -1469,12 +866,15 @@ class DesktopApp(object):
 
         tools = tk.Frame(inp_card, bg=CARD)
         tools.pack(side="top", fill="x", padx=10, pady=(0, 10))
-        attach_btn = ui_theme.flat_button(tools, "附件", self.choose_attachments,
-                                          icon=ui_theme.icon_image("plus", MUTED, 14),
-                                          bg=FIELD_BG, fg=INK, hover_bg="#E4F0EC",
-                                          padx=10, pady=4)
-        attach_btn.pack(side="left")
-        _Tooltip(attach_btn, "添加图片或文档（也可以直接 Ctrl+V 粘贴图片）")
+
+        plus_btn = tk.Button(tools, text="", image=ui_theme.icon_image("plus", INK, 15),
+                             font=FONT_BOLD, relief="flat", bd=0, highlightthickness=0,
+                             cursor="hand2", padx=10, pady=4, bg=FIELD_BG, fg=INK,
+                             activebackground=BLUE_BG, activeforeground=INK,
+                             command=lambda: self._open_plus_menu(plus_btn))
+        plus_btn.pack(side="left")
+        self.plus_btn = plus_btn
+        _Tooltip(plus_btn, "文件上传、引用文件与计划模式")
 
         self.perm_var = tk.StringVar()
         self.perm_box = ttk.Combobox(tools, textvariable=self.perm_var, state="readonly",
@@ -1482,36 +882,44 @@ class DesktopApp(object):
                                      values=[label for label, _ in PERMISSION_MODES])
         self.perm_box.bind("<<ComboboxSelected>>", self._on_permission_pick)
         self.perm_picker = ui_theme.CapsulePicker(
-            tools, self.perm_box, lambda s: "权限 · " + s,
+            tools, self.perm_box, lambda s: s,
             on_change=lambda idx: self._on_permission_pick(None),
-            icon_kind="shield", bg=FIELD_BG, border="#E2ECE9", hover_bg="#E4F0EC", fg=MUTED)
+            icon_kind="shield", bg=FIELD_BG, border=FIELD_BG, hover_bg=BLUE_BG, fg=MUTED)
         self.perm_picker.wrap.pack(side="left", padx=(7, 0))
         _Tooltip(self.perm_picker.btn, "敏感操作需要确认的程度")
         self._set_permission_ui()
 
         self.plan_mode = tk.BooleanVar(value=False)
-        plan_btn = tk.Button(tools, text="先看计划", font=FONT_SMALL, relief="flat",
+        plan_btn = tk.Button(tools, text="计划模式", font=FONT_SMALL, relief="flat",
                              bd=0, cursor="hand2", padx=10, pady=4,
+                             bg=BLUE_BG, fg=BLUE,
                              activebackground=BLUE_BG, activeforeground=BLUE)
-        plan_btn.pack(side="left", padx=(7, 0))
         self.plan_btn = plan_btn
 
         def _sync_plan(*args: Any) -> None:
             on = bool(self.plan_mode.get())
-            plan_btn.configure(text="✓ 先看计划" if on else "先看计划",
-                               bg=BLUE_BG if on else FIELD_BG,
-                               fg=BLUE if on else MUTED)
+            if on:
+                plan_btn.configure(text="✓ 计划模式  ×", bg=BLUE_BG, fg=BLUE)
+                if not plan_btn.winfo_manager():
+                    plan_btn.pack(side="left", padx=(7, 0), after=self.perm_picker.wrap)
+            else:
+                if plan_btn.winfo_manager():
+                    plan_btn.pack_forget()
 
         self.plan_mode.trace_add("write", _sync_plan)
         _sync_plan()
         plan_btn.configure(command=lambda: self.plan_mode.set(not self.plan_mode.get()))
-        _Tooltip(plan_btn, "开启后先列出执行计划，确认无误再动手")
+        _Tooltip(plan_btn, "当前处于计划模式：先出计划确认后再执行。点击或按 Shift+Tab 退出。")
+
+        root.bind("<Shift-Tab>", self._toggle_plan_shortcut, add="+")
 
         self.send_button = tk.Button(tools, text="发送", width=6, font=FONT_BOLD, bg=BLUE,
                                      fg="#FFFFFF", activebackground=ui_theme.BLUE_HOVER,
                                      activeforeground="#FFFFFF", relief="flat", bd=0,
-                                     cursor="hand2", padx=10, pady=4, command=self.send)
+                                     cursor="hand2", padx=14, pady=6, command=self.send)
         self.send_button.pack(side="right")
+        self.model_menu = ModelMenu(tools, self)
+        self.model_menu.wrap.pack(side="right", padx=(0, 6))
         clear_btn2 = ui_theme.flat_button(tools, "清空", self.clear_chat,
                                           bg=CARD, fg=FAINT, hover_bg=FIELD_BG,
                                           font=FONT_SMALL, padx=7, pady=4)
@@ -1532,14 +940,14 @@ class DesktopApp(object):
                  font=FONT_SMALL, bg=BG, fg=FAINT).pack(side="right")
 
         # 中间消息区：grid + weight=1 吃掉全部弹性空间
-        middle = tk.Frame(main, bg=BG, padx=12, pady=4)
+        middle = tk.Frame(main, bg=BG, padx=28, pady=6)
         middle.grid(row=1, column=0, sticky="nsew")
         middle.columnconfigure(0, weight=1)
         middle.rowconfigure(0, weight=1)
         self.text = tk.Text(middle, height=10, wrap="word", state="disabled", bg=BG,
                             fg=INK, font=("Microsoft YaHei UI", 11), relief="flat", bd=0,
-                            padx=8, pady=8, spacing1=2, spacing3=2,
-                            selectbackground="#A7E8DA", selectforeground="#0B2E29")
+                            padx=10, pady=10, spacing1=2, spacing3=3,
+                            selectbackground=SELECT_BG, selectforeground=SELECT_FG)
         scroll = ttk.Scrollbar(middle, orient="vertical", command=self.text.yview)
         def on_scroll(first, last):
             scroll.set(first, last)
@@ -1550,7 +958,7 @@ class DesktopApp(object):
         self.text.configure(yscrollcommand=on_scroll)
         scroll.grid(row=0, column=1, sticky="ns", padx=(6, 0))
         self.text.grid(row=0, column=0, sticky="nsew")
-        self.progress_panel = tk.Frame(middle, bg=FIELD_BG)
+        self.progress_panel = tk.Frame(middle, bg=FIELD_BG, highlightthickness=1, highlightbackground=LINE)
         self.progress_head = tk.Button(
             self.progress_panel, command=self._toggle_progress, anchor="w",
             bg=FIELD_BG, fg=BLUE, relief="flat", font=FONT_SMALL, cursor="hand2")
@@ -1562,6 +970,7 @@ class DesktopApp(object):
         self.text.bind("<Configure>", self._resize_reports)
         # 点正文时把键盘焦点交给文字区，Ctrl+C / Ctrl+A 才会作用于选中的文字。
         self.text.bind("<Button-1>", self._focus_text, add="+")
+        self.text.bind("<MouseWheel>", self._on_text_mousewheel, add="+")
         self.text.bind("<Button-3>", self._text_menu, add="+")
         self.text.bind("<Control-c>", self._copy_selection)
         self.text.bind("<Control-C>", self._copy_selection)
@@ -1629,7 +1038,7 @@ class DesktopApp(object):
     def _on_map_focus(self, event: Any) -> None:
         # 子控件也会冒泡 Map 事件，不能在刷新列表时打断用户搜索。
         if event.widget is self.root:
-            _apply_caption_style(self.root, True)
+            _apply_caption_style(self.root, ui_theme.current_mode() == ui_theme.MODE_DARK)
         if event.widget is self.root and self.root.focus_get() is None:
             self._focus_input()
 
@@ -1640,75 +1049,66 @@ class DesktopApp(object):
     def _configure_tags(self) -> None:
         t = self.text
         t.tag_config("me_label", foreground=FAINT, font=FONT_SMALL, justify="right",
-                     rmargin=12, spacing1=10, spacing3=2)
+                     rmargin=16, spacing1=12, spacing3=4)
         t.tag_config("me", foreground=ME_INK, background=ME_BUBBLE, justify="left",
                      font=("Microsoft YaHei UI", 11), lmargin1=56, lmargin2=56,
-                     rmargin=16, spacing1=5, spacing2=4, spacing3=6)
-        t.tag_config("me_row", justify="right", rmargin=10, spacing3=4)
+                     rmargin=20, spacing1=5, spacing2=4, spacing3=6)
+        t.tag_config("me_row", justify="right", rmargin=14, spacing3=4)
         t.tag_config("agent_label", foreground=BLUE, font=("Microsoft YaHei UI", 10, "bold"),
-                     lmargin1=16, spacing1=14, spacing3=5)
+                     lmargin1=20, spacing1=18, spacing3=7)
         t.tag_config("agent", foreground=INK, background=AGENT_BUBBLE,
-                     font=("Microsoft YaHei UI", 11), lmargin1=16, lmargin2=16, rmargin=32,
-                     spacing1=2, spacing2=5, spacing3=4)
-        t.tag_config("heading", font=FONT_TITLE, spacing1=10, spacing3=5)
+                     font=("Microsoft YaHei UI", 11), lmargin1=20, lmargin2=20, rmargin=44,
+                     spacing1=2, spacing2=5, spacing3=5)
+        t.tag_config("heading", font=FONT_TITLE, spacing1=12, spacing3=6)
         t.tag_config("strong", font=FONT_BOLD)
         t.tag_config("code", background=BLUE_BG, foreground=BLUE,
                      font=("Consolas", 10), wrap="char")
-        t.tag_config("quote", foreground="#476560", lmargin1=30, lmargin2=30, rmargin=40)
+        t.tag_config("quote", foreground=MUTED, lmargin1=34, lmargin2=34, rmargin=48)
         t.tag_config("hint", foreground=MUTED, background=BG,
-                     font=FONT_SMALL, lmargin1=16, lmargin2=16, rmargin=24,
-                     spacing1=1, spacing3=1)
+                     font=FONT_SMALL, lmargin1=20, lmargin2=20, rmargin=28,
+                     spacing1=2, spacing3=2)
         t.tag_config("error_title", foreground=RED, background=RED_BG,
-                     font=("Microsoft YaHei UI", 11, "bold"), lmargin1=22, lmargin2=22, rmargin=60,
+                     font=("Microsoft YaHei UI", 11, "bold"), lmargin1=24, lmargin2=24, rmargin=60,
                      spacing1=8, spacing3=2)
-        t.tag_config("error_body", foreground="#A9322C", background=RED_BG,
-                     font=FONT, lmargin1=22, lmargin2=22, rmargin=60, spacing3=8)
-        # 富文本渲染：标题层级、行内字体组合、代码块与语法配色。
-        t.tag_config("h1", font=("Microsoft YaHei UI", 16, "bold"), foreground="#0C2824",
-                     lmargin1=16, lmargin2=16, rmargin=32, spacing1=14, spacing3=6)
-        t.tag_config("h2", font=("Microsoft YaHei UI", 14, "bold"), foreground="#10332E",
-                     lmargin1=16, lmargin2=16, rmargin=32, spacing1=12, spacing3=5)
-        t.tag_config("h3", font=("Microsoft YaHei UI", 12, "bold"), foreground="#16433D",
-                     lmargin1=16, lmargin2=16, rmargin=32, spacing1=10, spacing3=4)
-        t.tag_config("h4", font=("Microsoft YaHei UI", 11, "bold"), foreground="#1D544C",
-                     lmargin1=16, lmargin2=16, rmargin=32, spacing1=8, spacing3=3)
-        t.tag_config("h5", font=FONT_BOLD, foreground="#2B5E57",
-                     lmargin1=16, lmargin2=16, rmargin=32, spacing1=6, spacing3=2)
-        t.tag_config("h6", font=("Microsoft YaHei UI", 10, "bold"), foreground=MUTED,
-                     lmargin1=16, lmargin2=16, rmargin=32, spacing1=6, spacing3=2)
+        t.tag_config("error_body", foreground=RED, background=RED_BG,
+                     font=FONT, lmargin1=24, lmargin2=24, rmargin=60, spacing3=8)
+        for name, size, color, sp1, sp3 in (
+                ("h1", 16, INK, 14, 7), ("h2", 14, INK, 12, 6), ("h3", 12, INK, 10, 5),
+                ("h4", 11, INK, 9, 4), ("h5", 10, BLUE, 8, 3), ("h6", 10, MUTED, 7, 3)):
+            font = ("Microsoft YaHei UI", size, "bold")
+            t.tag_config(name, font=font, foreground=color, lmargin1=20, lmargin2=20,
+                         rmargin=40, spacing1=sp1, spacing3=sp3)
         t.tag_config("f_b", font=("Microsoft YaHei UI", 11, "bold"))
         t.tag_config("f_i", font=("Microsoft YaHei UI", 11, "italic"))
         t.tag_config("f_bi", font=("Microsoft YaHei UI", 11, "bold italic"))
-        t.tag_config("f_code", font=("Consolas", 10), background="#E2F2EE", foreground=BLUE)
-        t.tag_config("f_math", font=("Cambria Math", 11), background="#FFF8E1", foreground="#6B4E00")
+        t.tag_config("f_code", font=("Consolas", 10), background=BLUE_BG, foreground=BLUE)
+        t.tag_config("f_math", font=("Cambria Math", 11), background=AMBER_BG, foreground=AMBER)
         t.tag_config("f_sup", font=("Microsoft YaHei UI", 8), offset=4, foreground=BLUE)
         t.tag_config("strike", overstrike=True)
-        t.tag_config("codeblock", font=("Consolas", 10), background="#182B29",
-                     foreground="#E6F4F1", lmargin1=26, lmargin2=26, rmargin=44,
+        t.tag_config("codeblock", font=("Consolas", 10), background=CODE_BG,
+                     foreground=CODE_FG, lmargin1=24, lmargin2=24, rmargin=40,
                      spacing1=0, spacing2=2, spacing3=0)
-        t.tag_config("codepad", font=("Consolas", 6), background="#182B29",
-                     lmargin1=26, lmargin2=26, rmargin=44, spacing1=0, spacing3=0)
-        t.tag_config("code_label", font=("Consolas", 9, "bold"), background="#203A36", foreground="#7DD3FC",
-                     lmargin1=26, lmargin2=26, rmargin=44, spacing1=7, spacing3=5)
+        t.tag_config("codepad", font=("Consolas", 6), background=CODE_BG,
+                     lmargin1=24, lmargin2=24, rmargin=40, spacing1=0, spacing3=0)
+        t.tag_config("code_label", font=("Consolas", 9, "bold"), background=CODE_HEADER, foreground=CYAN,
+                     lmargin1=24, lmargin2=24, rmargin=40, spacing1=7, spacing3=5)
         t.tag_config("tok_keyword", foreground="#82AAFF")
         t.tag_config("tok_string", foreground="#86EFAC")
-        t.tag_config("tok_comment", foreground="#6E8F89")
+        t.tag_config("tok_comment", foreground="#7B8BA5")
         t.tag_config("tok_number", foreground="#FCD34D")
-        t.tag_config("hr", foreground="#C5D8D3", font=("Consolas", 10), lmargin1=16, lmargin2=16,
-                     rmargin=40, spacing1=6, spacing3=6)
-        t.tag_config("footnote", font=FONT_SMALL, foreground=MUTED, lmargin1=16,
-                     lmargin2=26, rmargin=32)
+        t.tag_config("hr", foreground=LINE, font=("Consolas", 10), lmargin1=20, lmargin2=20,
+                     rmargin=44, spacing1=6, spacing3=6)
+        t.tag_config("footnote", font=FONT_SMALL, foreground=MUTED, lmargin1=20,
+                     lmargin2=20, rmargin=36)
         t.tag_config("qbar", foreground=SIDE_ACCENT)
         for lv in range(6):
-            t.tag_config("li_%d" % lv, lmargin1=16 + lv * 20, lmargin2=34 + lv * 20, rmargin=32)
-        # 模型思考块（灰色小字，可点击标题折叠）
-        t.tag_config("think_head", font=FONT_SMALL_BOLD, foreground=MUTED, lmargin1=16,
-                     lmargin2=16, rmargin=32, spacing1=8, spacing3=3)
-        t.tag_config("think", font=("Microsoft YaHei UI", 10), foreground="#5B7672",
-                     background=BG, lmargin1=34, lmargin2=34, rmargin=48,
+            t.tag_config("li_%d" % lv, lmargin1=20 + lv * 20, lmargin2=38 + lv * 20, rmargin=40)
+        t.tag_config("think_head", font=FONT_SMALL_BOLD, foreground=MUTED, lmargin1=20,
+                     lmargin2=20, rmargin=40, spacing1=8, spacing3=3)
+        t.tag_config("think", font=("Microsoft YaHei UI", 10), foreground=MUTED,
+                     background=BG, lmargin1=36, lmargin2=36, rmargin=52,
                      spacing1=2, spacing2=4, spacing3=2)
-        # 选中高亮必须压在所有带背景色的标签之上，否则选中的字看起来没反应。
-        t.tag_config("sel", background="#A7E8DA", foreground="#0B2E29")
+        t.tag_config("sel", background=SELECT_BG, foreground=SELECT_FG)
         t.tag_raise("sel")
 
     def _insert_agent_label(self) -> None:
@@ -1766,16 +1166,13 @@ class DesktopApp(object):
             self._bind_side_wheel(child)
 
     @staticmethod
-    def _bind_side_btn_hover(btn: Any, base_bg: str, base_fg: Optional[str] = None,
-                             hover_fg: Optional[str] = None) -> None:
+    def _bind_side_btn_hover(btn: Any, base_bg: Any = None, base_fg: Any = None,
+                             hover_fg: Any = None) -> None:
         def on_enter(event: Any) -> None:
-            btn.configure(bg=SIDE_HOVER, **({"fg": hover_fg} if hover_fg else {}))
+            btn.configure(bg=SIDE_HOVER, fg=SIDE_INK if hover_fg is None else hover_fg)
 
         def on_leave(event: Any) -> None:
-            opts = {"bg": base_bg}
-            if base_fg is not None:
-                opts["fg"] = base_fg
-            btn.configure(**opts)
+            btn.configure(bg=SIDE_BG, fg=SIDE_DIM)
 
         btn.bind("<Enter>", on_enter, add="+")
         btn.bind("<Leave>", on_leave, add="+")
@@ -1801,17 +1198,18 @@ class DesktopApp(object):
         item._full_title_text = ""
         bar = tk.Frame(item, bg=SIDE_BG, width=3)
         bar.pack(side="left", fill="y")
-        right = tk.Frame(item, width=34, height=24, bg=SIDE_BG)
-        # 必须先 pack 右侧时间/菜单槽位，再让标题按钮吃剩余宽度，否则右侧被挤重叠。
-        right.pack(side="right", padx=(0, 6))
+        right = tk.Frame(item, width=36, height=26, bg=SIDE_BG)
+        # 右侧槽位先 pack，测试与标题截断都依赖这个顺序。
+        right.pack(side="right", padx=(0, 5))
         right.pack_propagate(False)
-        select = tk.Button(item, font=FONT, pady=6, anchor="w", padx=9,
+        select = tk.Button(item, font=FONT, pady=7, anchor="w", padx=8,
                            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-                           bg=SIDE_BG, fg="#B6CFCA",
+                           bg=SIDE_BG, fg=SIDE_DIM,
                            activebackground=SIDE_ACTIVE, activeforeground=SIDE_INK,
                            command=lambda s=sid: self._load_session(s))
         select.pack(side="left", fill="x", expand=True)
-        time_lbl = tk.Label(right, text="", font=FONT_SMALL, bg=SIDE_BG, fg=SIDE_FAINT)
+        select.bind("<Double-Button-1>", lambda e, s=sid: (self._rename_session_prompt(s), "break")[1], add="+")
+        time_lbl = tk.Label(right, text="", font=("Microsoft YaHei UI", 8), bg=SIDE_BG, fg=SIDE_FAINT)
         time_lbl.place(relx=0.5, rely=0.5, anchor="center")
         more = tk.Button(right, text="···", font=FONT_SMALL, bg=SIDE_BG, fg=SIDE_INK,
                          activebackground=SIDE_HOVER, activeforeground=SIDE_INK,
@@ -1861,7 +1259,7 @@ class DesktopApp(object):
                 w.configure(bg=bg)
             item.bar.configure(bg=SIDE_ACCENT if active else bg)
             item.more.configure(bg=bg, fg=SIDE_INK if (hover or active) else SIDE_DIM)
-            item.select.configure(fg=SIDE_INK if active else ("#D3E6E2" if hover else "#A9C4BF"),
+            item.select.configure(fg=SIDE_INK if active else (SIDE_INK if hover else SIDE_DIM),
                                   font=FONT_BOLD if active else FONT)
             if hover:
                 item.more.tkraise()
@@ -1884,8 +1282,8 @@ class DesktopApp(object):
                 w = SIDE_W - 34
             active = (item.sid == self.current_sid)
             text = _ellipsize_px(item._full_title_text, self._side_measure_font,
-                                 max(40, w - 58))
-            select.configure(text=text, fg=SIDE_INK if (active or item._hover) else "#A9C4BF",
+                                 max(40, w - 60))
+            select.configure(text=text, fg=SIDE_INK if (active or item._hover) else SIDE_DIM,
                              font=FONT_BOLD if active else FONT,
                              bg=SIDE_ACTIVE if active else (SIDE_HOVER if item._hover else SIDE_BG))
         except Exception:
@@ -2017,8 +1415,9 @@ class DesktopApp(object):
             self._new_chat_in_project_ws(path)
 
     def _menu(self) -> Any:
-        return tk.Menu(self.root, tearoff=0, bg="#FFFFFF", fg=INK,
-                       activebackground=BLUE_BG, activeforeground=INK,
+        return tk.Menu(self.root, tearoff=0, bg=CARD, fg=INK,
+                       activebackground=BLUE_BG, activeforeground=BLUE,
+                       disabledforeground=FAINT, selectcolor=BLUE,
                        font=FONT_SMALL, relief="solid", bd=1)
 
     def _show_view_menu(self, widget: Any) -> None:
@@ -2029,6 +1428,9 @@ class DesktopApp(object):
         menu.add_command(label=("    " if grouped else "✓  ") + "平铺列表",
                          command=lambda: self._set_sidebar_mode("flat"))
         menu.add_separator()
+        menu.add_separator()
+        menu.add_command(label=("✓  " if self._show_archived else "    ") + "已归档会话",
+                         command=self._toggle_archived_view)
         menu.add_command(label="全部展开", command=lambda: self._collapse_all(False))
         menu.add_command(label="全部折叠", command=lambda: self._collapse_all(True))
         try:
@@ -2178,7 +1580,12 @@ class DesktopApp(object):
         item = entry[0]
         more = item.more
         menu = self._menu()
+        cur = db.get_session(sid) or {}
         menu.add_command(label="重命名", command=lambda s=sid: self._rename_session_prompt(s))
+        if cur.get("archived"):
+            menu.add_command(label="取消归档", command=lambda s=sid: self._unarchive_session(s))
+        else:
+            menu.add_command(label="归档", command=lambda s=sid: self._archive_session(s))
         menu.add_command(label="删除", command=lambda s=sid: self._delete_session(s))
         try:
             if x is None or y is None:
@@ -2192,12 +1599,32 @@ class DesktopApp(object):
                 pass
             self._check_session_leave(item)
 
+    def _archive_session(self, sid: str) -> None:
+        if self.busy and sid == self.current_sid:
+            messagebox.showinfo(APP_TITLE, "正在回复中，等这句说完再归档。", parent=self.root)
+            return
+        db.set_session_archived(sid, True)
+        if sid == self.current_sid:
+            rows = db.list_sessions()
+            if rows:
+                self._load_session(rows[0]["id"])
+            else:
+                self._load_session(db.create_session("新的对话", workspace=self._default_workspace()))
+        self._refresh_sessions()
+
+    def _unarchive_session(self, sid: str, open_after: bool = False) -> None:
+        db.set_session_archived(sid, False)
+        self._refresh_sessions()
+        if open_after:
+            self._load_session(sid)
+
+    def _toggle_archived_view(self) -> None:
+        self._show_archived = not self._show_archived
+        self._refresh_sessions()
+
     def _rename_session_prompt(self, sid: str) -> None:
-        cur_title = ""
-        for r in db.list_sessions(limit=1000):
-            if r["id"] == sid:
-                cur_title = r["title"]
-                break
+        row = db.get_session(sid)
+        cur_title = row["title"] if row else ""
         val = _PromptDialog.ask(self.root, "重命名会话", "给这段对话起个好找的名字。",
                                 initial=cur_title)
         if val is not None and val.strip():
@@ -2213,7 +1640,8 @@ class DesktopApp(object):
             return
         query = self.session_filter.get().strip()
         default_ws = self._default_workspace()
-        rows = db.list_sessions(limit=1000, query=query)
+        archived_view = bool(getattr(self, "_show_archived", False))
+        rows = db.list_sessions(limit=1000, query=query, archived=archived_view)
         ws_rows = db.list_workspaces()
         ws_map = {w["key"]: w for w in ws_rows}
         groups: Dict[str, Dict[str, Any]] = {}
@@ -2242,7 +1670,7 @@ class DesktopApp(object):
                      "latest": 0, "ws_ts": (w["updated_at"] if w else 0), "sessions": []}
                 groups[key] = g
             g["sessions"].append(r)
-            ts = r.get("updated_at") or 0
+            ts = r.get("chat_ts") or r.get("updated_at") or 0
             if ts > g["latest"]:
                 g["latest"] = ts
 
@@ -2259,14 +1687,18 @@ class DesktopApp(object):
             if not query and g["hidden"] and cur_key != g["key"]:
                 continue
             visible_groups.append(g)
+        if archived_view:
+            visible_groups = []
         visible_groups.sort(key=lambda g: (-int(g["pinned"]), -int(bool(g["sessions"])),
                                            -float(g["latest"] or g.get("ws_ts") or 0),
                                            int(g["position"]), g["key"]))
         self._group_lookup = {g["key"]: g for g in visible_groups}
-        self._section_title_var.set("项目" if self._sidebar_mode == "grouped" else "会话")
+        self._section_title_var.set("已归档" if archived_view else ("项目" if self._sidebar_mode == "grouped" else "会话"))
 
         layout: List[Any] = []
-        if self._sidebar_mode == "grouped":
+        if archived_view:
+            layout = [("session", r, False) for r in rows]
+        elif self._sidebar_mode == "grouped":
             for g in visible_groups:
                 collapsed = False if query else bool(g["collapsed"])
                 layout.append(("group", g, collapsed))
@@ -2326,7 +1758,12 @@ class DesktopApp(object):
                     self._session_items[sid] = self._session_row(sid)
                 item, select, more = self._session_items[sid]
                 item._full_title_text = s["title"] or "新的对话"
-                item.time_lbl.configure(text=_rel_time(s.get("updated_at")))
+                if archived_view:
+                    item.time_lbl.configure(text="已归档")
+                    select.configure(command=lambda s=sid: self._unarchive_session(s, open_after=True))
+                else:
+                    item.time_lbl.configure(text=_rel_time(s.get("chat_ts") or s.get("updated_at")))
+                    select.configure(command=lambda s=sid: self._load_session(s))
                 self._set_session_hover(item, getattr(item, "_hover", False))
                 self._fit_session_title(item)
                 item.grid(row=i, column=0, sticky="ew",
@@ -2341,7 +1778,10 @@ class DesktopApp(object):
                 self._extra_rows.append(lbl)
 
         if not layout:
-            empty_text = "没有找到匹配的会话" if query else "还没有项目\n点击上方「＋」添加一个文件夹开始"
+            if archived_view:
+                empty_text = "没有找到匹配的归档会话" if query else "还没有已归档的会话\n在会话右侧菜单里可以归档"
+            else:
+                empty_text = "没有找到匹配的会话" if query else "还没有项目\n点击上方「＋」添加一个文件夹开始"
             self.empty_sessions.configure(text=empty_text)
             self.empty_sessions.grid(row=0, column=0, sticky="ew")
         else:
@@ -2392,29 +1832,29 @@ class DesktopApp(object):
         return show(self, self.busy and bool(self.last_usage))
 
     def _build_usage(self, foot):
-        card_bg = "#172B28"
-        panel = tk.Frame(foot, bg=card_bg, padx=11, pady=8, highlightthickness=1,
-                         highlightbackground="#23413C")
-        panel.pack(fill="x", pady=(0, 10))
+        panel = tk.Frame(foot, bg=SIDE_CARD, padx=10, pady=7, highlightthickness=1,
+                         highlightbackground=SIDE_LINE)
+        self._usage_panel = panel
+        panel.pack(fill="x", pady=(0, 9))
         panel.columnconfigure(0, weight=1, uniform="metrics")
         panel.columnconfigure(1, weight=1, uniform="metrics")
         self.usage_values = []
         self.usage_tips = []
         for i, caption in enumerate(("输出", "缓存命中", "输入", "速度")):
             row, col = divmod(i, 2)
-            cell = tk.Frame(panel, bg=card_bg)
+            cell = tk.Frame(panel, bg=SIDE_CARD)
             cell.grid(row=row, column=col, sticky="ew",
-                      padx=(0 if col == 0 else 6, 0), pady=(0 if row == 0 else 6, 0))
+                      padx=(0 if col == 0 else 8, 0), pady=(0 if row == 0 else 6, 0))
             cell.columnconfigure(0, weight=1)
-            label = tk.Label(cell, text=caption, bg=card_bg, fg=SIDE_DIM,
+            label = tk.Label(cell, text=caption, bg=SIDE_CARD, fg=SIDE_FAINT,
                              font=("Microsoft YaHei UI", 8), anchor="w", pady=0)
             label.grid(row=0, column=0, sticky="ew")
             if i == 3:
                 self.speed_label = label
-            value = tk.Label(cell, text="—", bg=card_bg, anchor="w", pady=0,
+            value = tk.Label(cell, text="—", bg=SIDE_CARD, anchor="w", pady=0,
                              font=("Consolas", 10, "bold"),
-                             fg=SIDE_ACCENT if i == 1 else "#DFF5F0")
-            value.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+                             fg=CYAN if i == 1 else SIDE_INK)
+            value.grid(row=1, column=0, sticky="ew", pady=(1, 0))
             self.usage_values.append(value)
             self.usage_tips.extend([_Tooltip(label, ""), _Tooltip(value, "")])
 
@@ -2487,6 +1927,7 @@ class DesktopApp(object):
             messagebox.showinfo(APP_TITLE, "正在回复中，等这一句说完再切换。",
                                 parent=self.root)
             return
+        self._show_archived = False
         try:
             workspace = db.session_workspace(sid)
         except Exception as exc:
@@ -2520,6 +1961,28 @@ class DesktopApp(object):
             self._set_status("")
             self._focus_input()
 
+    def _on_text_mousewheel(self, event: Any) -> None:
+        if event.delta <= 0 or self.busy or self._auto_loading_more:
+            return
+        if str(self.older.cget("state")) != "normal" or self.text.yview()[0] > 0.04:
+            return
+        self._auto_loading_more = True
+        sid, page = self.current_sid, self.page_index
+        self.root.after(30, lambda: self._auto_load_older(sid, page))
+
+    def _auto_load_older(self, sid: str, page: int) -> None:
+        try:
+            if (sid, page) != (self.current_sid, self.page_index):
+                return
+            self._turn_page(1)
+            if self.page_index != page:
+                self.text.see("end")
+        finally:
+            self.root.after(350, self._finish_auto_load_older)
+
+    def _finish_auto_load_older(self) -> None:
+        self._auto_loading_more = False
+
     def _turn_page(self, delta: int) -> None:
         if not self.busy and self.current_sid:
             self._show_page(max(0, self.page_index + delta))
@@ -2541,7 +2004,7 @@ class DesktopApp(object):
         self.page_index, self.page_count = page, len(rows)
         self.older.configure(state="normal" if more else "disabled")
         self.newer.configure(state="normal" if page else "disabled")
-        if more or page:
+        if page or more:
             self.history_bar.grid()
         else:
             self.history_bar.grid_remove()
@@ -2770,15 +2233,15 @@ class DesktopApp(object):
                       bd=0, cursor="hand2", padx=4,
                       command=lambda idx=i: self.remove_attachment(idx)).pack(side="left")
         for i, item in enumerate(self.doc_attachments):
-            chip = tk.Frame(bar, bg="#F0F9F6", highlightthickness=1, highlightbackground="#D5ECE6")
+            chip = tk.Frame(bar, bg=FIELD_BG, highlightthickness=1, highlightbackground=LINE)
             chip.pack(side="left", padx=(14 if (i == 0 and not self.attachments) else 0, 8), pady=(10, 0))
             tk.Label(chip, text="文档", font=FONT_SMALL, bg=BLUE_BG, fg=BLUE,
                      padx=5, pady=2).pack(side="left", padx=(6, 0), pady=4)
             name = item.get("name") or "文档"
             label = name[:20] + ("…" if len(name) > 20 else "")
-            tk.Label(chip, text=label, font=FONT_SMALL, bg="#F0F9F6", fg=INK).pack(
+            tk.Label(chip, text=label, font=FONT_SMALL, bg=FIELD_BG, fg=INK).pack(
                 side="left", padx=(6, 0))
-            tk.Button(chip, text="×", font=FONT_SMALL, bg="#F0F9F6", fg=MUTED, relief="flat",
+            tk.Button(chip, text="×", font=FONT_SMALL, bg=FIELD_BG, fg=MUTED, relief="flat",
                       bd=0, cursor="hand2", padx=4,
                       command=lambda idx=i: self.remove_document(idx)).pack(side="left")
 
@@ -2796,7 +2259,23 @@ class DesktopApp(object):
                     pass
         self._refresh_attachments()
 
+    def _open_plus_menu(self, anchor: Any) -> Any:
+        pm = getattr(self, "plus_menu", None)
+        if pm is None:
+            pm = self.plus_menu = PlusMenu(self)
+        if pm.pop is not None:
+            pm.close()
+            return None
+        return pm.open(anchor)
+
+    def _toggle_plan_shortcut(self, event: Any = None):
+        if self.busy:
+            return "break"
+        self.plan_mode.set(not self.plan_mode.get())
+        return "break"
+
     def new_chat(self, workspace: Optional[str] = None) -> None:
+        self._show_archived = False
         if self.busy:
             messagebox.showinfo(APP_TITLE, "正在回复中，等这一句说完再新建。",
                                 parent=self.root)
@@ -2842,11 +2321,10 @@ class DesktopApp(object):
                 old.destroy()
             except Exception:
                 pass
-        frame = self._welcome_frame = tk.Frame(self.text, bg=BG, padx=12, pady=14)
-        frame.place(relx=.5, rely=.46, anchor="center")
-        tk.Label(frame, image=ui_theme.logo_image(64), bg=BG).pack(pady=(0, 14))
+        frame = self._welcome_frame = tk.Frame(self.text, bg=BG, padx=14, pady=12)
+        frame.place(relx=.5, rely=.5, anchor="center")
         tk.Label(frame, text="今天想让我帮你做点什么？",
-                 font=("Microsoft YaHei UI", 20, "bold"), bg=BG, fg=INK).pack()
+                 font=("Microsoft YaHei UI", 21, "bold"), bg=BG, fg=INK).pack()
         tk.Label(frame, text="整理文件、查找资料、写报告，直接告诉我一句话就行",
                  font=FONT, bg=BG, fg=MUTED).pack(pady=(8, 22))
         grid = tk.Frame(frame, bg=BG)
@@ -2869,32 +2347,37 @@ class DesktopApp(object):
             self._focus_input()
         for i, (icon_kind, title, detail, prompt) in enumerate(ideas):
             card = tk.Frame(grid, bg=CARD, cursor="hand2", takefocus=True,
-                            highlightthickness=1, highlightbackground=LINE, padx=14, pady=12)
+                            highlightthickness=1, highlightbackground=LINE, padx=15, pady=13)
             card.grid(row=i // 2, column=i % 2, sticky="nsew", padx=6, pady=6)
             top_row = tk.Frame(card, bg=CARD)
             top_row.pack(fill="x")
-            ibox = tk.Label(top_row, image=ui_theme.icon_image(icon_kind, BLUE, 16), bg=CARD)
-            ibox.pack(side="left")
+            tile_bg = CYAN_BG if i == 1 else BLUE_BG
+            icon_color = CYAN if i == 1 else BLUE
+            ibox_bg = tk.Frame(top_row, bg=tile_bg, padx=6, pady=5)
+            ibox_bg.pack(side="left")
+            ibox = tk.Label(ibox_bg, image=ui_theme.icon_image(icon_kind, icon_color, 16), bg=tile_bg)
+            ibox.pack()
             tlbl = tk.Label(top_row, text="  " + title, anchor="w",
                             font=("Microsoft YaHei UI", 10, "bold"), fg=INK, bg=CARD)
             tlbl.pack(side="left")
             dlbl = tk.Label(card, text=detail, anchor="w", font=FONT_SMALL, fg=MUTED,
-                            bg=CARD, padx=24)
-            dlbl.pack(fill="x", pady=(5, 0))
-            all_w = [card, top_row, ibox, tlbl, dlbl]
-            def tint(bg_color, border_color, widgets=all_w):
+                            bg=CARD, padx=40)
+            dlbl.pack(fill="x", pady=(7, 0))
+            all_w = [card, top_row, tlbl, dlbl]
+            def tint(bg_color, border_color, widgets=all_w, box=ibox_bg, lbl=ibox, normal_bg=tile_bg):
                 for child in widgets:
                     child.configure(bg=bg_color)
+                box.configure(bg=normal_bg)
+                lbl.configure(bg=normal_bg)
                 card.configure(highlightbackground=border_color)
-            for w in all_w:
-                w.bind("<Enter>", lambda e, f=tint: f("#F2FAF7", "#9ED8CB"))
+            for w in [card, top_row, ibox_bg, ibox, tlbl, dlbl]:
+                w.bind("<Enter>", lambda e, f=tint: f(FIELD_BG, BLUE))
                 w.bind("<Leave>", lambda e, f=tint: f(CARD, LINE))
                 w.bind("<Button-1>", lambda e, p=prompt: fill(p))
             card.bind("<Return>", lambda e, p=prompt: fill(p))
-        grid.columnconfigure(0, weight=1, minsize=215)
-        grid.columnconfigure(1, weight=1, minsize=215)
+        grid.columnconfigure(0, weight=1, minsize=225)
+        grid.columnconfigure(1, weight=1, minsize=225)
 
-    # ── 文本插入（Text 平时是 disabled，避免用户改到历史记录）──
     def _on_top_resize(self, event: Any) -> None:
         if getattr(event, "width", 0) != self._top_width:
             self._top_width = event.width
@@ -2908,8 +2391,7 @@ class DesktopApp(object):
             if width <= 1:
                 shown = text[:24] + ("…" if len(text) > 24 else "")
             else:
-                fixed = (self.effort_picker.wrap.winfo_reqwidth()
-                         + self.model_picker.wrap.winfo_reqwidth() + 120)
+                fixed = self.more_btn.winfo_reqwidth() + 96
                 avail = max(80, width - fixed)
                 shown = text
                 if self._title_font.measure(shown) > avail:
@@ -3083,14 +2565,14 @@ class DesktopApp(object):
     def _append_user_text(self, text: str) -> None:
         # 气泡用只读 Text 实现：既保持气泡外观，又能拖动选中、Ctrl+C 复制。
         frame = tk.Frame(self.text, bg=ME_BUBBLE, bd=0, highlightthickness=1,
-                         highlightbackground="#C4E7DD")
+                         highlightbackground=LINE)
         frame.pack_propagate(False)
         view = tk.Text(frame, width=1, height=1, wrap="word", font=("Microsoft YaHei UI", 11),
                        bg=ME_BUBBLE, fg=ME_INK, relief="flat", bd=0, highlightthickness=0,
                        padx=14, pady=10, cursor="xterm", insertwidth=0, spacing2=3)
         view.insert("1.0", text)
         view.configure(state="disabled")
-        view.tag_config("sel", background="#8FD9C7", foreground="#06231F")
+        view.tag_config("sel", background=SELECT_BG, foreground=SELECT_FG)
         view.tag_raise("sel")
         view.bind("<Button-1>", lambda e, v=view: v.focus_set(), add="+")
         view.bind("<Control-c>", lambda e, v=view: self._copy_from_widget(v))
@@ -3106,7 +2588,7 @@ class DesktopApp(object):
         self.root.after_idle(lambda it=item: self._measure_bubble(it))
 
     def _bubble_menu(self, event: Any, text: str, widget: Any = None) -> None:
-        menu = tk.Menu(self.root, tearoff=0)
+        menu = self._menu()
         if widget is not None:
             has_sel = bool(widget.tag_ranges("sel"))
             menu.add_command(label="复制选中文字", state="normal" if has_sel else "disabled",
@@ -3157,7 +2639,7 @@ class DesktopApp(object):
             pass
 
     def _build_text_menu(self) -> None:
-        menu = tk.Menu(self.root, tearoff=0)
+        menu = self._menu()
         menu.add_command(label="复制选中文字", command=self._copy_selection)
         menu.add_command(label="全选本页文字", command=self._select_all)
         self._text_menu_widget = menu
@@ -3271,7 +2753,7 @@ class DesktopApp(object):
         style.map("Report.Treeview", background=[("selected", BLUE_BG)],
                   foreground=[("selected", INK)])
         style.configure("Report.Treeview.Heading", font=FONT_BOLD, foreground=BLUE,
-                        background="#F0F8F5", bordercolor=LINE_SOFT, relief="flat")
+                        background=FIELD_BG, bordercolor=LINE_SOFT, relief="flat")
         grid = ttk.Treeview(frame, columns=columns, show="headings", style="Report.Treeview",
                             height=min(7, len(rows)-1), selectmode="browse")
         for n, col in enumerate(columns):
@@ -3281,7 +2763,7 @@ class DesktopApp(object):
             units = max(sum(2 if ord(c) > 127 else 1 for c in row[n][:40]) for row in rows)
             size = max(92, min(320, 20 + units * 8))
             grid.column(col, width=size, minwidth=size, stretch=True, anchor=anchor)
-        grid.tag_configure("stripe", background="#F5FAF8")
+        grid.tag_configure("stripe", background=FIELD_BG)
         for idx, row in enumerate(rows[1:]):
             grid.insert("", "end", values=row, tags=("stripe",) if idx % 2 else ())
         grid.grid(row=0, column=0, sticky="nsew")
@@ -3493,7 +2975,7 @@ class DesktopApp(object):
         tk.Label(head, text=title, font=FONT_SMALL_BOLD, bg=CARD, fg=BLUE).pack(
             side="left", padx=(12, 8), pady=(9, 6))
         ui_theme.flat_button(head, "浏览器预览", lambda: self.open_preview(source),
-                             bg=BLUE_BG, fg=BLUE, hover_bg="#D4EFE8",
+                             bg=BLUE_BG, fg=BLUE, hover_bg=BLUE_BG,
                              font=FONT_SMALL, padx=10, pady=2).pack(side="right", padx=(4, 10), pady=(7, 5))
         def copy_src() -> None:
             self.root.clipboard_clear()
@@ -3503,7 +2985,7 @@ class DesktopApp(object):
                              font=FONT_SMALL, padx=8, pady=2).pack(side="right", pady=(7, 5))
         body = tk.Label(panel, text=(text[:1200] + ("…" if len(text) > 1200 else "")),
                         justify="left", anchor="w", font=("Consolas", 10),
-                        bg=FIELD_BG, fg="#1D2B36", padx=12, pady=10,
+                        bg=FIELD_BG, fg=INK, padx=12, pady=10,
                         wraplength=max(300, self.text.winfo_width() - 140))
         body.pack(fill="x", padx=12, pady=(0, 12))
         self._diagram_bodies.append(body)
@@ -3520,7 +3002,7 @@ class DesktopApp(object):
             self._link_by_url[url] = tag
             self._link_targets[tag] = url
             t = self.text
-            t.tag_configure(tag, foreground="#1177AA", underline=True)
+            t.tag_configure(tag, foreground=BLUE, underline=True)
             t.tag_bind(tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
             t.tag_bind(tag, "<Leave>", lambda e: t.configure(cursor="xterm"))
             t.tag_bind(tag, "<Button-1>", lambda e, u=url: self._open_url(u))
@@ -3773,10 +3255,11 @@ class DesktopApp(object):
         scroll.pack(side="right", fill="y")
         tree.pack(fill="x")
         from tkinter.scrolledtext import ScrolledText
-        view = ScrolledText(win, height=13, width=76, wrap="char", font=FONT_SMALL, relief="flat")
+        view = ScrolledText(win, height=13, width=76, wrap="char", font=FONT_SMALL, relief="flat",
+                            bg=CARD, fg=INK, selectbackground=SELECT_BG, selectforeground=SELECT_FG, insertbackground=BLUE)
         view.pack(fill="both", expand=True)
-        view.tag_configure("add", foreground="#08785b")
-        view.tag_configure("remove", foreground="#ba352f")
+        view.tag_configure("add", foreground=GREEN)
+        view.tag_configure("remove", foreground=RED)
 
         def show(event=None):
             if not tree.selection():
@@ -3909,15 +3392,15 @@ class DesktopApp(object):
         wrap = max(240, self.text.winfo_width() - 170)
         card = tk.Frame(self.text, bg=CARD, highlightthickness=1, highlightbackground=LINE)
         head = tk.Frame(card, bg=CARD)
-        head.pack(fill="x", padx=12, pady=(8, 5))
+        head.pack(fill="x", padx=12, pady=(10, 6))
         status = tk.Label(head, text="●", font=("Microsoft YaHei UI", 9, "bold"),
-                          bg=CARD, fg="#D97706")
+                          bg=CARD, fg=BLUE)
         status.pack(side="left")
         title = tk.Label(head, text=self._tool_title(name, arguments), font=FONT_BOLD,
                          bg=CARD, fg=INK, anchor="w", justify="left", wraplength=wrap)
         title.pack(side="left", padx=(8, 8), fill="x", expand=True)
         badge = tk.Label(head, text=name + (" · 需要确认" if risky else ""),
-                         font=("Consolas", 9), bg=FIELD_BG, fg=MUTED, padx=7, pady=1)
+                         font=("Consolas", 9), bg=FIELD_BG, fg=MUTED, padx=7, pady=2)
         badge.pack(side="right")
         self._tool_wraps.append(title)
         preview = self._tool_preview(name, arguments)
@@ -3925,12 +3408,16 @@ class DesktopApp(object):
             if len(preview) > 500:
                 preview = preview[:500] + " …"
             cmd = tk.Label(card, text=preview, font=("Consolas", 9), bg=FIELD_BG,
-                           fg="#134E4A", anchor="w", justify="left", padx=10, pady=5,
+                           fg=CYAN, anchor="w", justify="left", padx=10, pady=6,
                            wraplength=wrap)
-            cmd.pack(fill="x", padx=12, pady=(0, 8))
+            cmd.pack(fill="x", padx=12, pady=(0, 9))
             self._tool_wraps.append(cmd)
+        accent = tk.Frame(card, bg=BLUE, width=3)
+        accent.place(x=0, y=0, width=3, relheight=1.0)
+        accent.lift()
         item: Dict[str, Any] = {"name": name, "frame": card, "status": status,
-                                "title": title, "badge": badge, "done": False}
+                                "title": title, "badge": badge, "done": False,
+                                "accent": accent}
         self._pending_tools.append(item)
         item.update(progress="执行中", label=_brief(title.cget("text"), 30))
         self._tool_cards.append(item)
@@ -3958,11 +3445,17 @@ class DesktopApp(object):
         self._show_progress()
         if cancelled:
             item["status"].configure(text="–", fg=MUTED)
+            if item.get("accent"):
+                item["accent"].configure(bg=FAINT)
             item["title"].configure(text=item["title"].cget("text") + " · 已取消", fg=MUTED)
         elif failed:
             item["status"].configure(text="✗", fg=RED)
+            if item.get("accent"):
+                item["accent"].configure(bg=RED)
         else:
-            item["status"].configure(text="✓", fg=BLUE)
+            item["status"].configure(text="✓", fg=GREEN)
+            if item.get("accent"):
+                item["accent"].configure(bg=GREEN)
         badge_text = name
         if "seconds" in info:
             badge_text += " · %s 秒" % info["seconds"]
@@ -3974,7 +3467,7 @@ class DesktopApp(object):
         details = tk.Text(frame, width=56,
                           height=min(10, max(2, 2 + output.count("\n") + len(output) // 60)),
                           wrap="word", font=("Consolas", 9), relief="flat", bd=0,
-                          bg=FIELD_BG, fg=INK, padx=10, pady=7, highlightthickness=0)
+                          bg=CODE_BG, fg=CODE_FG, padx=10, pady=8, highlightthickness=0)
         details.insert("end", output[:32000])
         if len(output) > 32000:
             details.insert("end", "\n… 仅展示前 32000 个字符")
@@ -3990,7 +3483,7 @@ class DesktopApp(object):
 
         toggle_btn = tk.Button(bar, text="查看输出 · %d 字符" % len(output), font=FONT_SMALL,
                                bg=BLUE_BG, fg=BLUE, relief="flat", cursor="hand2",
-                               activebackground="#D4EFE8", padx=9, pady=2, command=toggle)
+                               activebackground=BLUE_BG, padx=9, pady=2, command=toggle)
         toggle_btn.pack(side="left")
         path = info.get("document")
         if path and os.path.splitext(path)[1].lower() in (".docx", ".xlsx"):
@@ -4000,7 +3493,7 @@ class DesktopApp(object):
                 except OSError as exc:
                     messagebox.showerror("无法打开目录", str(exc), parent=self.root)
             tk.Button(bar, text="打开所在目录", command=reveal, relief="flat", cursor="hand2",
-                      bg="#E8F1F3", fg=BLUE, font=FONT_SMALL, padx=8, pady=2).pack(
+                      bg=BLUE_BG, fg=BLUE, font=FONT_SMALL, padx=8, pady=2).pack(
                           side="left", padx=(6, 0))
         item["result_frame"] = bar
         item["details"] = details
@@ -4137,7 +3630,7 @@ class DesktopApp(object):
         if kind == "title":
             title = " ".join(str(data or "").split()).strip()[:40]
             if title and self.current_sid:
-                db.rename_session(self.current_sid, title)
+                db.rename_session(self.current_sid, title, custom=False)
                 self._refresh_sessions()
         elif kind == "thought_delta":
             self._append_thought(str(data or ""))
@@ -4162,7 +3655,7 @@ class DesktopApp(object):
             info = data if isinstance(data, dict) else {}
             self.current_step = int(info.get("step", 1) or 1)
             self.step_max = int(info.get("max", 1) or 1)
-            self._set_status("正在处理 · 第 %d / %d 步" % (self.current_step, self.step_max))
+            self._set_status("正在处理…")
         elif kind == "draft":
             self._close_thought()
             self._set_status("正在根据文件生成正文…")
@@ -4193,7 +3686,7 @@ class DesktopApp(object):
                          "error_body")
             btn = ui_theme.flat_button(self.text, "去设置", self.open_settings,
                                        bg=CARD, fg=BLUE, hover_bg=BLUE_BG,
-                                       border="#E7B7B3", font=FONT_SMALL, padx=12, pady=3)
+                                       border=RED, font=FONT_SMALL, padx=12, pady=3)
             self._embed(btn)
             self.error_shown = True
             write_log("对话报错：%s | 原始：%s" % (info["title"], info["raw"]))
@@ -4272,6 +3765,8 @@ class DesktopApp(object):
         self.busy = False
         self.model_box.configure(state="readonly")
         self.effort_box.configure(state="readonly")
+        if getattr(self, "model_menu", None) is not None:
+            self.model_menu.refresh_trigger()
         self.perm_box.configure(state="readonly")
         self.send_button.configure(text="发送", command=self.send, state="normal", bg=BLUE,
                                    activebackground=ui_theme.BLUE_HOVER)
@@ -4322,8 +3817,11 @@ class DesktopApp(object):
     def _refresh_pickers(self) -> None:
         try:
             cat = self.rt.model_catalog()
-            labels = ["离线演示" if m.get("provider") == "mock" else
-                      (m["label"] or m["model"]) for m in cat["models"]]
+            labels = []
+            for m in cat["models"]:
+                base_label = "离线演示" if m.get("provider") == "mock" else (m["label"] or m["model"])
+                pname = m.get("provider_name") or "" if m.get("provider_id") else ""
+                labels.append((pname + " · " + base_label) if pname else base_label)
             self.model_box["values"] = labels
             self._model_ids = [m["id"] for m in cat["models"]]
             cur = cat["active_model"]
@@ -4344,6 +3842,9 @@ class DesktopApp(object):
                 pk = getattr(self, pk_name, None)
                 if pk is not None:
                     pk.sync()
+            mm = getattr(self, "model_menu", None)
+            if mm is not None:
+                mm.refresh_trigger()
         except Exception as exc:
             write_log("刷新模型下拉失败：%s" % exc)
 
@@ -4355,8 +3856,13 @@ class DesktopApp(object):
             mid = self._model_ids[idx]
         except (ValueError, IndexError, AttributeError):
             return
+        self._switch_model(mid)
+
+    def _switch_model(self, mid: str) -> None:
         result = self.rt.use_model(mid)
         if result.get("ok"):
+            recent = [x for x in self._recent_model_ids if x != mid]
+            self._recent_model_ids = [mid] + recent[:5]
             self._wire_agent()
             self._set_status("")
             self._append_hint(result["message"])
@@ -4364,6 +3870,18 @@ class DesktopApp(object):
         else:
             messagebox.showwarning("切换失败", str(result.get("message", "")), parent=self.root)
         self._refresh_pickers()
+        if self.wizard and self.wizard.winfo_exists() and hasattr(self.wizard, "provider_list_frame"):
+            self.wizard.refresh_provider_list()
+
+    def open_model_switcher(self) -> Any:
+        if self.busy:
+            self._set_status("任务结束后可切换模型")
+            return None
+        mm = getattr(self, "model_menu", None)
+        if mm is not None:
+            mm.open()
+            return mm.pop
+        return None
 
     def _on_effort_pick(self, event: Any = None) -> None:
         try:
@@ -4378,6 +3896,16 @@ class DesktopApp(object):
             write_log("保存思考等级失败：%s" % exc)
         self.effort_picker.sync()
         self._append_hint("思考等级已设为「%s」" % self.effort_var.get().replace("思考·", ""))
+        mm = getattr(self, "model_menu", None)
+        if mm is not None:
+            mm.refresh_trigger()
+
+    def _set_effort_code(self, code: str) -> None:
+        for label, c in EFFORT_CHOICES:
+            if c == code:
+                self.effort_var.set(label)
+                self._on_effort_pick(None)
+                return
 
     def _set_permission_ui(self) -> None:
         labels = [label for label, _ in PERMISSION_MODES]
@@ -4517,7 +4045,7 @@ class DesktopApp(object):
         if self.scheduler.running:
             self._record_task("执行中")
         if first_turn:
-            db.rename_session(self.current_sid, content[:24])
+            db.rename_session(self.current_sid, content[:24], custom=False)
             self._refresh_sessions()
         self.page_count += 1
         self.pending_final = ""
@@ -4525,6 +4053,8 @@ class DesktopApp(object):
         self.stop_requested.clear()
         self.model_box.configure(state="disabled")
         self.effort_box.configure(state="disabled")
+        if getattr(self, "model_menu", None) is not None:
+            self.model_menu.refresh_trigger()
         self.perm_box.configure(state="disabled")
         self.send_button.configure(text="停止", command=self.stop, bg="#C43D37",
                                    activebackground="#A8322D", disabledforeground="#F8D7D5")
@@ -4637,6 +4167,12 @@ class DesktopApp(object):
         if kind == "confirm":
             self._open_confirm(data if isinstance(data, dict) else {})
             return
+        if kind == "ask_user":
+            self._open_ask_user(data if isinstance(data, dict) else {})
+            return
+        if kind == "config_tool_changed":
+            self._apply_config_tool_change(data if isinstance(data, dict) else {})
+            return
         if self.closing:
             return
         try:
@@ -4656,6 +4192,29 @@ class DesktopApp(object):
         agent.permission_check = self._needs_approval
         # 桌面端禁止全局自动放行，只有相同联网请求可以在会话内复用许可。
         agent.auto_confirm = False
+        self._attach_ask_handler()
+
+    def _attach_ask_handler(self) -> None:
+        ctx = getattr(self.rt, "ctx", None)
+        if ctx is not None:
+            ctx.ask_user_handler = self._ask_user_from_worker
+            ctx.config_changed_handler = self._on_config_tool_changed
+
+    def _on_config_tool_changed(self, payload: Dict[str, Any]) -> None:
+        self.events.put(("config_tool_changed", payload if isinstance(payload, dict) else {}))
+
+    def _apply_config_tool_change(self, data: Dict[str, Any]) -> None:
+        try:
+            target_theme = str(data.get("ui_theme_mode") or "").strip()
+            if target_theme in ("dark", "light") and target_theme != self.theme_mode:
+                self.set_theme_mode(target_theme, persist=False)
+            self._wire_agent()
+            self._refresh_pickers()
+            if getattr(self, "model_menu", None) is not None:
+                self.model_menu.refresh_trigger()
+            self.refresh_balance()
+        except Exception:
+            write_log("刷新配置变更界面失败：\n" + traceback.format_exc())
 
     def _on_event_from_worker(self, kind: str, data: Any) -> None:
         self.events.put((str(kind), data))
@@ -4714,8 +4273,13 @@ class DesktopApp(object):
             if self._sensitive_arguments(arguments):
                 return True
             mode = "ask"
+        if tool.name == "update_config" and str(arguments.get("action", "")).lower() in ("get", "read", "status"):
+            return False
         if mode == "never":
             return False
+        if tool.name == "update_config" and (arguments.get("provider") or arguments.get("model")
+                                              or arguments.get("active_model")):
+            return True
         if mode == "auto":
             # 必要时询问：普通调用自动放行，敏感文件与危险命令仍要确认。
             if self._sensitive_arguments(arguments):
@@ -4742,6 +4306,12 @@ class DesktopApp(object):
         text = "%s\n工具：%s\n工作目录：%s\n\n%s" % (
             friendly_tool(tool.name, arguments), tool.name, self.rt.cfg.get("workspace", "."),
             json.dumps(arguments, ensure_ascii=False, indent=2))
+        if tool.name == "update_config":
+            safe_args = json.loads(json.dumps(arguments, ensure_ascii=False))
+            if isinstance(safe_args.get("provider"), dict) and safe_args["provider"].get("api_key"):
+                safe_args["provider"]["api_key"] = "（新 Key 已填写，此处隐藏显示）"
+            text = "AI 想要更新 MiniAgent 的配置（自动备份并立即生效）\n\n" + json.dumps(
+                safe_args, ensure_ascii=False, indent=2)
         if tool.name == "create_document" and tool.source == "builtin":
             path = os.path.abspath(os.path.join(self.rt.cfg.get("workspace", "."), arguments["path"]))
             text = "新建文件（不会覆盖已有文件）\n%s\n\n内容预览\n%s" % (path, arguments["content"])
@@ -4816,6 +4386,57 @@ class DesktopApp(object):
 
     def _confirm_done(self, rec: Dict[str, Any]) -> None:
         self.confirm_dialog = None
+        try:
+            self.pending_confirms.remove(rec)
+        except ValueError:
+            pass
+
+    def _ask_user_from_worker(self, questions: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if self.closing or self.stop_requested.is_set():
+            return {"answers": {}, "note": "任务已停止或程序正在退出，用户未能作答。"}
+        timeout = 300
+        rec = {"event": threading.Event(), "allow": False, "answers": {},
+               "deadline": time.monotonic() + timeout}
+        try:
+            self.events.put(("ask_user", {"record": rec, "questions": questions}))
+            answered = rec["event"].wait(timeout)
+            answers = rec.get("answers") or {}
+            if answered and answers and not self.stop_requested.is_set() and not self.closing:
+                return {"answers": answers}
+        except Exception:
+            write_log("提问等待异常：\n" + traceback.format_exc())
+        return {"answers": {}, "note": "用户未作答（可能跳过、超时或停止了任务），请根据上下文自行判断继续，不要重复提问。"}
+
+    def _open_ask_user(self, data: Dict[str, Any]) -> None:
+        rec = data.get("record")
+        questions = data.get("questions") or []
+        if not isinstance(rec, dict) or not questions:
+            if isinstance(rec, dict):
+                rec["event"].set()
+            return
+        if self.stop_requested.is_set() or self.closing:
+            rec["event"].set()
+            return
+        if self.tray_hidden or self.root.state() == "iconic":
+            self.notify("MiniAgent · 想听听你的想法", "AI 在执行中有问题想问你，打开窗口查看。", True)
+            self._restore_window()
+        # 同时只保留一个交互弹窗，避免确认框和提问框叠在一起卡住用户。
+        if self._dialog_alive() or (self.question_dialog is not None and self.question_dialog.winfo_exists()):
+            rec["event"].set()
+            return
+        self.pending_confirms.append(rec)
+        try:
+            timeout = max(10, int((rec.get("deadline") or (time.monotonic() + 300)) - time.monotonic()))
+            self.question_dialog = AskUserDialog(
+                self.root, rec, questions, self._ask_user_done, timeout=timeout)
+            self.question_dialog.lift()
+        except Exception:
+            write_log("提问弹窗创建失败：\n" + traceback.format_exc())
+            rec["event"].set()
+            self._ask_user_done(rec)
+
+    def _ask_user_done(self, rec: Dict[str, Any]) -> None:
+        self.question_dialog = None
         try:
             self.pending_confirms.remove(rec)
         except ValueError:
@@ -5008,8 +4629,17 @@ class DesktopApp(object):
     def after_setup(self, result: Dict[str, Any]) -> None:
         """向导改的是顶层标量；同步回模型目录并重建后端（与 WebUI 一致）。"""
         try:
-            mid = self.rt.models.active_id() or "default"
             cfg = self.rt.cfg
+            active = self.rt.models.active() or {}
+            if (active.get("provider_id") or
+                    (active.get("api_base") and active["api_base"].rstrip("/") !=
+                     str(cfg.get("api_base") or "").rstrip("/"))):
+                import uuid as _uuid
+                mid = "default"
+                if self.rt.models.get(mid):
+                    mid = "custom-" + _uuid.uuid4().hex[:6]
+            else:
+                mid = self.rt.models.active_id() or "default"
             saved = self.rt.save_model({
                 "id": mid,
                 "label": str(cfg.get("model", "") or mid),
@@ -5021,6 +4651,8 @@ class DesktopApp(object):
             })
             if not saved.get("ok"):
                 raise RuntimeError(str(saved.get("message", "模型目录同步失败")))
+            self.rt.models.set_active(mid)
+            self.rt.rebuild_llm()
             self._wire_agent()
         except Exception as exc:
             write_log("重建模型后端失败：\n" + traceback.format_exc())
@@ -5030,6 +4662,87 @@ class DesktopApp(object):
         self._set_status("")
         self.refresh_balance()
         self._append_hint(str(result.get("message", "") or "设置已保存"))
+
+    def set_theme_mode(self, mode: str, persist: bool = True) -> str:
+        """切换深色/浅色模式：只刷新界面颜色与样式，不重建会话或模型。"""
+        mode = ui_theme.MODE_LIGHT if mode == ui_theme.MODE_LIGHT else ui_theme.MODE_DARK
+        if persist:
+            self.rt.cfg.set("ui_theme_mode", mode)
+            try:
+                from miniagent.onboarding import config_target
+                self.rt.cfg.save(config_target(self.rt.cfg))
+            except Exception as exc:
+                write_log("保存界面主题失败：%s" % exc)
+        if getattr(self, "context_popup", None) is not None:
+            try:
+                from miniagent import context_panel
+                context_panel.dismiss(self)
+            except Exception:
+                pass
+        for attr in ("_active_popup", "_action_menu"):
+            active = getattr(self.root, attr, None)
+            if active is not None:
+                try:
+                    active.close()
+                except Exception:
+                    pass
+        ui_theme.retheme_widgets(self.root, mode)
+        self.theme_mode = mode
+        _sync_theme_globals()
+        self.root.configure(bg=BG)
+        _setup_ttk_style(self.root)
+        self._configure_tags()
+        self.text.configure(bg=BG, fg=INK, selectbackground=SELECT_BG, selectforeground=SELECT_FG)
+        try:
+            focused = self.root.focus_get()
+            self.inp_card.configure(highlightbackground=BLUE if focused is self.input else LINE)
+        except Exception:
+            self.inp_card.configure(highlightbackground=LINE)
+        for name in ("model_picker", "effort_picker", "perm_picker"):
+            pk = getattr(self, name, None)
+            if pk is not None:
+                try:
+                    pk.sync()
+                except Exception:
+                    pass
+        if getattr(self, "model_menu", None) is not None:
+            self.model_menu.close()
+            self.model_menu.refresh_trigger()
+        if getattr(self, "plus_menu", None) is not None:
+            self.plus_menu.close()
+        for item, _select, _more in list(self._session_items.values()):
+            self._set_session_hover(item, getattr(item, "_hover", False))
+        for frame in list(self._project_items.values()):
+            self._set_project_hover(frame, getattr(frame, "_hover", False))
+        wf = getattr(self, "_welcome_frame", None)
+        if wf is not None:
+            try:
+                if wf.winfo_exists():
+                    self._build_welcome()
+            except Exception:
+                pass
+        if getattr(self, "_text_menu_widget", None) is not None:
+            try:
+                self._text_menu_widget.configure(bg=CARD, fg=INK, activebackground=BLUE_BG, activeforeground=BLUE)
+            except Exception:
+                pass
+        self._show_progress(self.progress_end)
+        _apply_window_icon(self.root)
+        for child in self.root.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                try:
+                    if child.wm_state() != "withdrawn":
+                        _apply_window_icon(child)
+                except Exception:
+                    pass
+        if self._wizard_alive():
+            try:
+                self.wizard.nav_sep.configure(bg=LINE)
+                self.wizard.refresh_theme_cards()
+                self.wizard.select_page(self.wizard.active_page)
+            except Exception:
+                pass
+        return mode
 
     # ── 关闭 ──
     def enable_tray(self):
@@ -5045,23 +4758,9 @@ class DesktopApp(object):
         return bool(self.tray and self.tray.notify(title, body, warning))
 
     def _close_window(self):
+        # 点窗口 X 直接最小化到托盘，不弹确认框或气泡通知；仅托盘右键菜单退出程序。
         if not self.tray:
             return self.on_close()
-        if not self.close_to_tray:
-            choice = messagebox.askyesnocancel(
-                APP_TITLE, "关闭窗口后继续在系统托盘运行吗？\n\n"
-                "是：本次启动期间关闭到托盘，定时任务继续运行。\n"
-                "否：退出 MiniAgent，定时任务暂停。", parent=self.root)
-            if choice is None:
-                return
-            if not choice:
-                return self.on_close()
-            self.close_to_tray = True
-        if not self.notify("MiniAgent 正在后台运行", "单击托盘图标恢复窗口，右键可彻底退出。"):
-            self.close_to_tray = False
-            if messagebox.askyesno(APP_TITLE, "托盘不可用，是否直接退出？", parent=self.root):
-                self.on_close()
-            return
         self.tray_hidden = True
         if self.scheduler.win and self.scheduler.win.winfo_exists():
             self.scheduler.win.destroy()
@@ -5093,13 +4792,7 @@ class DesktopApp(object):
         if not action:
             return
         if action == "exit":
-            if self.busy and self.tray_hidden:
-                self.tray_hidden = False
-                self.root.deiconify()
-            self.on_close()
-            if not self.closing:
-                self._restore_window()
-            return
+            return self.on_close(force=True)
         self._restore_window()
         if not self._dialog_alive():
             if action == "tasks":
@@ -5107,8 +4800,8 @@ class DesktopApp(object):
             elif action == "cron":
                 self.scheduler.open()
 
-    def on_close(self) -> None:
-        if self.busy:
+    def on_close(self, force: bool = False) -> None:
+        if self.busy and not force:
             if not messagebox.askokcancel(APP_TITLE, "还在回复中，确定要退出吗？",
                                           parent=self.root):
                 return
@@ -5180,23 +4873,74 @@ def _run_selftest(base_dir: str, frozen: bool, report_path: str) -> int:
     return 0 if ok else 1
 
 
+def _instance_event(name):
+    """同一 Windows 登录会话内，后启动的进程只通知已有窗口。"""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    ctypes.set_last_error(0)
+    handle = kernel.CreateEventW(None, False, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        try:
+            if not kernel.SetEvent(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+        return None
+    return kernel, handle
+
+
 def main() -> int:
     base_dir = _bootstrap()
     frozen = bool(getattr(sys, "frozen", False)) or hasattr(sys, "_MEIPASS")
     selftest = os.environ.get("MINIAGENT_SELFTEST", "").strip()
     if selftest:
         return _run_selftest(base_dir, frozen, selftest)
+    event = None
+    if os.name == "nt":
+        try:
+            event = _instance_event(r"Local\MiniAgent.Desktop.Restore.v1")
+            if event is None:
+                return 0
+        except OSError as exc:
+            _fatal("无法检查运行状态", str(exc))
+            return 1
     try:
         root = tk.Tk()
         root.withdraw()
     except Exception as exc:
         _fatal("窗口创建失败", str(exc) + "\n" + traceback.format_exc())
+        if event:
+            event[0].CloseHandle(event[1])
         return 1
     try:
         rt = _make_runtime(base_dir, frozen)
         app = DesktopApp(root, rt, base_dir, frozen)
+        if event:
+            kernel, handle = event
+            def restore():
+                if not app.closing:
+                    root.after(350, restore)
+                    if kernel.WaitForSingleObject(handle, 0) == 0:
+                        app._restore_window()
+                        modal = root.grab_current()
+                        if modal:
+                            modal.winfo_toplevel().lift()
+                            modal.focus_force()
+            restore()
         app.enable_tray()
         root.deiconify()
+        try:
+            root.state("zoomed")
+        except tk.TclError:
+            pass
         if not check_setup(rt.cfg).get("configured"):
             root.after(200, app.open_first_run_wizard)
         root.mainloop()
@@ -5207,6 +4951,10 @@ def main() -> int:
         except Exception:
             pass
         return 1
+    finally:
+        _release_icons()
+        if event:
+            event[0].CloseHandle(event[1])
     return 0
 
 

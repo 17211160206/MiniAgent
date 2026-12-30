@@ -15,6 +15,8 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
+from .util import api_request
+
 # 文档解析：PDF / Word 只取文字，PPT 保留图文排版
 _DOC_PURPOSES = {
     ".pdf": "text_recognition",
@@ -62,7 +64,7 @@ def deepseek_root(cfg) -> Optional[Tuple[str, str]]:
         return None
     if host != "deepseek.com" and not host.endswith(".deepseek.com"):
         return None
-    key = str(cfg.get("api_key", "") or os.environ.get("OPENAI_API_KEY", "") or "").strip()
+    key = str(cfg.get("api_key", "") or "").strip()
     if not key:
         return None
     root = base[:-3] if base.endswith("/v1") else base
@@ -166,7 +168,7 @@ def upload_file(cfg, path: str, purpose: Optional[str] = None) -> Dict[str, Any]
     body.extend(raw)
     add_line("\r\n--%s--\r\n" % boundary)
 
-    req = urllib.request.Request(
+    req = api_request(
         root + "/files", data=bytes(body), method="POST",
         headers={"Authorization": "Bearer " + key,
                  "Content-Type": "multipart/form-data; boundary=" + boundary})
@@ -192,7 +194,7 @@ def delete_file(cfg, file_id: str) -> bool:
     if not conf:
         raise DeepSeekError("未配置 DeepSeek API Key")
     root, key = conf
-    req = urllib.request.Request(
+    req = api_request(
         root + "/files/" + urllib.parse.quote(str(file_id), safe=""),
         headers={"Authorization": "Bearer " + key}, method="DELETE")
     try:
@@ -211,7 +213,7 @@ def get_balance(cfg) -> Dict[str, Any]:
     if not conf:
         raise DeepSeekError("未配置 DeepSeek API Key")
     root, key = conf
-    req = urllib.request.Request(
+    req = api_request(
         root + "/user/balance", headers={"Authorization": "Bearer " + key}, method="GET")
     try:
         with _open(cfg, req, timeout=15) as resp:

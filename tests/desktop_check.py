@@ -9,6 +9,22 @@ import unittest
 from pathlib import Path
 
 
+# 打包和自检共用这份清单。缺失测试文件时必须失败。
+TEST_GROUPS = {
+    "test_desktop_workspace": "原生窗口、会话与工作目录",
+    "test_desktop_images": "图片附件",
+    "test_desktop_protocol": "多轮对话和工具协议",
+    "test_desktop_plan": "计划、审批和停止",
+    "test_desktop_skills_context": "技能管理与上下文压缩",
+    "test_desktop_office": "Word 和 Excel 读写",
+    "test_desktop_markdown": "Markdown 渲染与网页预览",
+    "test_ask_user_tool": "交互提问",
+    "test_providers_llm": "供应商和模型协议",
+    "test_session_archive_db": "会话归档",
+    "test_update_config_tool": "配置管理",
+}
+
+
 def check():
     base = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(base))
@@ -29,14 +45,8 @@ def check():
         for key in list(os.environ):
             if key.startswith("MINIAGENT_") or key == "OPENAI_API_KEY":
                 os.environ.pop(key)
-        for name, title in (("workspace", "原生窗口、会话与工作目录"),
-                            ("images", "图片附件"),
-                            ("protocol", "多轮对话和工具协议"),
-                            ("plan", "计划、审批和停止"),
-                            ("skills_context", "技能管理与上下文压缩"),
-                            ("office", "Word 和 Excel 读写"),
-                            ("markdown", "Markdown 渲染与网页预览")):
-            suite = unittest.TestLoader().discover("tests", pattern="test_desktop_%s.py" % name)
+        for name, title in TEST_GROUPS.items():
+            suite = unittest.TestLoader().discover("tests", pattern=name + ".py")
             start = time.monotonic()
             result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
             ok = result.wasSuccessful() and result.testsRun > 0 and not result.skipped

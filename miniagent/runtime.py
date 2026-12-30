@@ -106,6 +106,18 @@ class Runtime(object):
             self.rebuild_llm()
         return result
 
+    def save_provider(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        result = self.models.upsert_provider(item)
+        if result.get("ok"):
+            self.rebuild_llm()
+        return result
+
+    def remove_provider(self, pid: str) -> Dict[str, Any]:
+        result = self.models.remove_provider(pid)
+        if result.get("ok"):
+            self.rebuild_llm()
+        return result
+
     def toggle_model(self, mid: str, enabled: bool) -> Dict[str, Any]:
         result = self.models.toggle(mid, enabled)
         if result.get("ok"):
@@ -141,6 +153,7 @@ class Runtime(object):
                            skills=self.skills, mcp=self.mcp)
         self.agent.kernel = self.kernel
         self.ctx = AgentContext(self.agent)
+        self.ctx.runtime = self
         self.kernel.provide("agent", self.agent)
         self.kernel.provide("llm", self.llm)
         self.kernel.startup()

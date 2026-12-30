@@ -80,6 +80,34 @@ def claim(row, now, note):
                (future.timestamp(), int(row["cycle"] != ONCE), note, row["id"], row["due"]))
 
 
+def style_ttk(win):
+    style = ttk.Style(win)
+    style.configure("Schedule.Treeview", background=ui.CARD, fieldbackground=ui.CARD,
+                    foreground=ui.INK, bordercolor=ui.LINE, lightcolor=ui.CARD,
+                    darkcolor=ui.CARD, rowheight=28, font=ui.FONT_SMALL)
+    style.map("Schedule.Treeview", background=[("selected", ui.BLUE_BG)],
+              foreground=[("selected", ui.INK)])
+    style.configure("Schedule.Treeview.Heading", background=ui.FIELD_BG,
+                    foreground=ui.MUTED, bordercolor=ui.LINE, relief="flat",
+                    font=ui.FONT_SMALL_BOLD)
+    style.map("Schedule.Treeview.Heading", background=[("active", ui.BLUE_BG)])
+    style.configure("Schedule.TEntry", fieldbackground=ui.FIELD_BG, foreground=ui.INK,
+                    bordercolor=ui.LINE, lightcolor=ui.LINE, darkcolor=ui.LINE)
+    style.map("Schedule.TEntry", fieldbackground=[("disabled", ui.FIELD_BG)],
+              foreground=[("disabled", ui.MUTED)])
+    style.configure("Schedule.TCombobox", fieldbackground=ui.FIELD_BG, background=ui.CARD,
+                    foreground=ui.INK, arrowcolor=ui.MUTED, bordercolor=ui.LINE,
+                    lightcolor=ui.LINE, darkcolor=ui.LINE, selectbackground=ui.BLUE_BG,
+                    selectforeground=ui.INK)
+    style.map("Schedule.TCombobox", fieldbackground=[("readonly", ui.FIELD_BG)],
+              foreground=[("readonly", ui.INK)],
+              selectbackground=[("readonly", ui.BLUE_BG)],
+              selectforeground=[("readonly", ui.INK)])
+    style.configure("Schedule.Vertical.TScrollbar", gripcount=0, background=ui.LINE,
+                    troughcolor=ui.CARD, bordercolor=ui.CARD, lightcolor=ui.LINE,
+                    darkcolor=ui.LINE, arrowcolor=ui.MUTED)
+
+
 class Scheduler:
     def __init__(self, app):
         self.app = app
@@ -180,6 +208,7 @@ class Scheduler:
         win = self.win = tk.Toplevel(self.app.root)
         win.title("定时任务")
         win.configure(bg=ui.CARD, padx=14, pady=14)
+        style_ttk(win)
         tk.Label(win, text="仅在 MiniAgent 运行时触发。忙时最多等 5 分钟，错过时只提醒，不补跑。",
                  bg=ui.CARD, fg=ui.MUTED, font=ui.FONT_SMALL).pack(anchor="w", pady=(0, 10))
         bar = tk.Frame(win, bg=ui.CARD)
@@ -188,12 +217,13 @@ class Scheduler:
                                ("删除", self.delete)):
             ui.flat_button(bar, label, command, bg=ui.FIELD_BG, fg=ui.BLUE).pack(side="left", padx=4)
         tree = self.tree = ttk.Treeview(win, columns=("date", "cycle", "kind", "body", "note"),
-                                        show="headings", height=10, selectmode="browse")
+                                        show="headings", height=10, selectmode="browse",
+                                        style="Schedule.Treeview")
         for col, title, width in zip(tree["columns"], ("下次执行", "重复", "类型", "内容", "上次状态"),
                                      (145, 75, 55, 240, 90)):
             tree.heading(col, text=title, anchor="w")
             tree.column(col, width=width, anchor="w")
-        scroll = ttk.Scrollbar(win, command=tree.yview)
+        scroll = ttk.Scrollbar(win, command=tree.yview, style="Schedule.Vertical.TScrollbar")
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         tree.pack(fill="both", expand=True)
@@ -257,23 +287,30 @@ class Scheduler:
         win = tk.Toplevel(a.root)
         win.title("新建定时任务")
         win.configure(bg=ui.CARD, padx=18, pady=16)
+        style_ttk(win)
         win.transient(self.win if self.win and self.win.winfo_exists() else a.root)
         win.grab_set()
         def label(text):
             tk.Label(win, text=text, font=ui.FONT_SMALL, bg=ui.CARD, fg=ui.MUTED,
                      wraplength=420, justify="left").pack(anchor="w", pady=(6, 4))
         label("首次执行时间（本机时间，按此日期确定星期几）")
-        field = ttk.Entry(win)
+        field = ttk.Entry(win, style="Schedule.TEntry")
         field.insert(0, due.strftime(FMT))
         field.pack(fill="x")
-        repeat = ttk.Combobox(win, values=(ONCE, DAILY, WEEKLY), state="readonly")
+        repeat = ttk.Combobox(win, values=(ONCE, DAILY, WEEKLY), state="readonly",
+                              style="Schedule.TCombobox")
         repeat.set(cycle)
         repeat.pack(fill="x", pady=6)
-        action = ttk.Combobox(win, values=("提醒", "执行"), state="readonly")
+        action = ttk.Combobox(win, values=("提醒", "执行"), state="readonly",
+                              style="Schedule.TCombobox")
         action.set(kind)
         action.pack(fill="x")
         label("内容")
-        prompt = tk.Text(win, height=4, width=48, wrap="word", font=ui.FONT)
+        prompt = tk.Text(win, height=4, width=48, wrap="word", font=ui.FONT,
+                         bg=ui.FIELD_BG, fg=ui.INK, insertbackground=ui.BLUE,
+                         relief="flat", highlightthickness=1,
+                         highlightbackground=ui.LINE, highlightcolor=ui.BLUE,
+                         selectbackground=ui.SELECT_BG, selectforeground=ui.INK)
         prompt.insert("1.0", body)
         prompt.pack(fill="x")
         label("提醒仅在本机弹出。执行会新建会话并调用模型，可能产生费用。\n"
@@ -294,5 +331,5 @@ class Scheduler:
                 a.input.delete("1.0", "end")
             win.destroy()
             self.open()
-        ui.flat_button(win, "确认创建", save, bg=ui.BLUE, fg="white",
+        ui.flat_button(win, "确认创建", save, bg=ui.BLUE, fg="#FFFFFF",
                        hover_bg=ui.BLUE_HOVER).pack(anchor="e", pady=(10, 0))

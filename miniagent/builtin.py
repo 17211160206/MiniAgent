@@ -21,7 +21,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from .tools import ToolError, tool
-from .util import LOG, is_within, safe_join, truncate
+from .util import LOG, api_request, is_within, safe_join, truncate
 
 BLOCKED_COMMAND_PATTERNS = [
     r"\bformat\s+[a-z]:",
@@ -60,7 +60,7 @@ def _deepseek_root(cfg) -> Optional[Any]:
         return None
     if host != "deepseek.com" and not host.endswith(".deepseek.com"):
         return None
-    key = str(cfg.get("api_key", "") or os.environ.get("OPENAI_API_KEY", "") or "").strip()
+    key = str(cfg.get("api_key", "") or "").strip()
     if not key:
         return None
     root = base[:-3] if base.endswith("/v1") else base
@@ -82,7 +82,7 @@ def _deepseek_tool_post(cfg, path: str, payload: Dict[str, Any], timeout: int = 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     attempts = 3
     for attempt in range(attempts):
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        req = api_request(url, data=data, headers=headers, method="POST")
         try:
             with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
@@ -572,12 +572,341 @@ def register_builtins(registry, ctx) -> List[str]:
         """返回当前系统时间和星期。"""
         return time.strftime("%Y-%m-%d %H:%M:%S %A", time.localtime())
 
+    # ── 结构化提问（参考 Kimi Code AskUserQuestion 设计）──
+    def ask_user_question(questions: list, background: bool = False) -> str:
+        """向用户弹出结构化选择题，收集偏好或澄清歧义。
+        :param questions: 1 到 4 个问题，每个问题含 question、header、options(2~4 个 label/description)、multi_select
+        """
+        if str(ctx.cfg.get("permission_mode", "ask") or "ask") == "never":
+            return "当前为完全自动模式，提问工具已禁用，请根据上下文自行判断并继续，不要反复提问。"
+        handler = getattr(ctx, "ask_user_handler", None)
+        if not callable(handler):
+            return "当前环境不支持弹窗提问，请直接在文字回复中向用户提问，不要再调用本工具。"
+        if not isinstance(questions, list) or not (1 <= len(questions) <= 4):
+            raise ToolError("questions 需要是 1 到 4 个问题的列表")
+        seen_q = set()
+        norm = []
+        for item in questions:
+            if not isinstance(item, dict):
+                raise ToolError("每个问题必须是 JSON 对象")
+            q = str(item.get("question", "") or "").strip()
+            opts = item.get("options")
+            if not q or q in seen_q:
+                raise ToolError("问题内容不能为空且不能重复：%r" % q)
+            seen_q.add(q)
+            if not isinstance(opts, list) or not (2 <= len(opts) <= 4):
+                raise ToolError("问题「%s」需要 2 到 4 个选项" % q)
+            seen_l = set()
+            clean_opts = []
+            for o in opts:
+                if isinstance(o, str):
+                    label, desc = o.strip(), ""
+                elif isinstance(o, dict):
+                    label = str(o.get("label", "") or "").strip()
+                    desc = str(o.get("description", "") or "").strip()
+                else:
+                    label, desc = "", ""
+                if not label or label in seen_l:
+                    raise ToolError("问题「%s」的选项名称不能为空且不能重复：%r" % (q, label))
+                seen_l.add(label)
+                clean_opts.append({"label": label, "description": desc})
+            norm.append({
+                "question": q,
+                "header": str(item.get("header", "") or "").strip()[:12],
+                "options": clean_opts,
+                "multi_select": bool(item.get("multi_select", False)),
+            })
+        try:
+            result = handler(norm)
+        except Exception as exc:
+            LOG.warning("提问回调异常: %s", exc)
+            return "提问窗口出现异常，用户未能作答。请根据上下文自行判断继续，不要重复提问。"
+        if not isinstance(result, dict):
+            result = {"answers": {}}
+        if not result.get("answers"):
+            result = {"answers": {}, "note": result.get("note") or
+                      "用户没有作答并关闭了问题，请根据上下文自行判断继续，不要重复提问。"}
+        return json.dumps(result, ensure_ascii=False)
+
+    # ── 自身配置查看与安全更新（供 updateConfig 技能调用）──
+    def update_config(action: str = "apply", reasoning_effort: Optional[str] = None,
+                      ui_theme_mode: Optional[str] = None, temperature: Optional[float] = None,
+                      max_tokens: Optional[int] = None, system_prompt: Optional[str] = None,
+                      active_model: Optional[str] = None, provider: Optional[dict] = None,
+                      model: Optional[dict] = None, activate_new_model: bool = False) -> str:
+        """查看或修改 MiniAgent 白名单内的模型与界面配置（自动备份并热重载，不回显 API Key）。"""
+        rt = getattr(ctx, "runtime", None)
+        if rt is None or not hasattr(rt, "models"):
+            return "当前运行环境不支持通过工具更新运行时配置，请引导用户在设置页手动修改。"
+
+        def masked_providers():
+            out = []
+            for p in rt.models.providers():
+                out.append({"id": p["id"], "name": p["name"], "type": p["type"],
+                            "api_base": p["api_base"], "enabled": p["enabled"],
+                            "has_key": bool(p.get("api_key"))})
+            return out
+
+        def snapshot():
+            keys = ("provider", "model", "api_base", "api_key", "reasoning_effort",
+                    "temperature", "max_tokens", "system_prompt", "ui_theme_mode", "active_model")
+            return ({k: rt.cfg.get(k) for k in keys},
+                    [dict(x) for x in rt.models.providers()],
+                    [dict(x) for x in rt.models.entries()])
+
+        def restore(snap):
+            keys, provs, models = snap
+            for k, v in keys.items():
+                rt.cfg.set(k, v)
+            rt.cfg.set("providers", provs)
+            rt.cfg.set("models", models)
+            rt.models.refresh()
+            rt.cfg.save(rt.config_path)
+            rt.rebuild_llm()
+
+        has_changes = (any(x is not None for x in (reasoning_effort, ui_theme_mode, temperature,
+                                                   max_tokens, system_prompt, active_model))
+                       or bool(provider or model))
+        if str(action or "").strip().lower() in ("get", "read", "status") or not has_changes:
+            cfg_dict = {
+                "config_path": rt.config_path,
+                "active_model_id": rt.models.active_id(),
+                "provider": rt.cfg.get("provider", ""),
+                "model": rt.cfg.get("model", ""),
+                "api_base": rt.cfg.get("api_base", ""),
+                "has_key": bool(rt.cfg.get("api_key")),
+                "reasoning_effort": rt.cfg.get("reasoning_effort", ""),
+                "ui_theme_mode": rt.cfg.get("ui_theme_mode", "dark"),
+                "temperature": rt.cfg.get("temperature", 0.3),
+                "max_tokens": rt.cfg.get("max_tokens", 4096),
+                "permission_mode": rt.cfg.get("permission_mode", "ask"),
+                "providers": masked_providers(),
+                "models": rt.models.list_models(),
+            }
+            return json.dumps(cfg_dict, ensure_ascii=False)
+
+        # ── 预检全部参数（先校验后写盘）──
+        eff = "" if reasoning_effort is None else str(reasoning_effort).strip().lower()
+        if eff == "off":
+            eff = "none"
+        if reasoning_effort is not None and eff not in ("", "low", "high", "max", "none"):
+            raise ToolError("reasoning_effort 只能是 low / high / max / none（或空字符串恢复默认）")
+        if ui_theme_mode is not None and str(ui_theme_mode).strip().lower() not in ("dark", "light"):
+            raise ToolError("ui_theme_mode 只能是 dark 或 light")
+        if temperature is not None and not (0.0 <= float(temperature) <= 2.0):
+            raise ToolError("temperature 必须在 0 到 2 之间")
+        if max_tokens is not None and not (256 <= int(max_tokens) <= 32768):
+            raise ToolError("max_tokens 必须在 256 到 32768 之间")
+        if provider is not None:
+            if not isinstance(provider, dict) or not str(provider.get("name", "") or "").strip():
+                raise ToolError("provider 必须包含非空 name")
+            if provider.get("api_key"):
+                raise ToolError("请在设置 → 模型服务中填写 API Key，勿通过对话发送密钥。")
+            ptype = str(provider.get("type", "openai") or "openai").lower()
+            if ptype not in ("openai", "openai_compat", "anthropic"):
+                raise ToolError("provider.type 只支持 openai 或 anthropic")
+        if model is not None:
+            if not isinstance(model, dict) or not str(model.get("provider_id", "") or "").strip() \
+                    or not str(model.get("model", "") or "").strip():
+                raise ToolError("model 必须包含 provider_id（所属供应商 id）和 model（模型名称）")
+
+        snap = snapshot()
+        backup_path = ""
+        try:
+            import shutil
+            if os.path.isfile(rt.config_path):
+                bdir = os.path.join(rt.home, "backups")
+                if not os.path.isdir(bdir):
+                    os.makedirs(bdir)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                backup_path = os.path.join(bdir, "config-%s.bak" % stamp)
+                if os.path.exists(backup_path):
+                    backup_path = os.path.join(bdir, "config-%s-%d.bak" % (stamp, int(time.time() * 1000) % 1000))
+                shutil.copy2(rt.config_path, backup_path)
+        except Exception as exc:
+            raise ToolError("备份原配置失败，为安全起见本次未做任何修改：%s" % exc)
+        changed = []
+        new_model_id = ""
+        try:
+            if provider:
+                item = dict(provider)
+                item["type"] = "anthropic" if str(item.get("type", "")).lower() == "anthropic" else "openai"
+                r = rt.models.upsert_provider(item)
+                if not r.get("ok"):
+                    raise ToolError(str(r.get("message", "保存供应商失败")))
+                changed.append("供应商「%s」" % item.get("name"))
+            if model:
+                if not rt.models.get_provider(model["provider_id"]):
+                    raise ToolError("找不到模型所属的供应商")
+                item = dict(model)
+                if not item.get("id"):
+                    import re as _re
+                    import uuid as _uuid
+                    slug = _re.sub(r"[^A-Za-z0-9._-]", "-", str(item["model"]))[:20].strip("-") or "m"
+                    mid = (str(item["provider_id"]) + "-" + slug)[:46]
+                    ids = {e["id"] for e in rt.models.entries()}
+                    while mid in ids:
+                        mid = mid[:40] + "-" + _uuid.uuid4().hex[:5]
+                    item["id"] = mid
+                r = rt.models.upsert(item)
+                if not r.get("ok"):
+                    raise ToolError(str(r.get("message", "保存模型失败")))
+                new_model_id = item["id"]
+                changed.append("模型「%s」" % (item.get("label") or item["model"]))
+                if activate_new_model:
+                    result = rt.models.set_active(new_model_id)
+                    if not result["ok"]:
+                        raise ToolError(result["message"])
+                    changed.append("切换当前模型")
+            if active_model and str(active_model).strip():
+                want = str(active_model).strip()
+                candidates = [e for e in rt.models.entries() if e.get("enabled", True)]
+                hit = next((e for e in candidates if e["id"] == want), None)
+                if hit is None:
+                    hits = [e for e in candidates if e.get("model") == want]
+                    if len(hits) == 1:
+                        hit = hits[0]
+                if hit is None:
+                    avail = ", ".join("%s(%s)" % (e["label"], e["id"]) for e in candidates[:15])
+                    raise ToolError("找不到模型「%s」，可用模型：%s" % (want, avail))
+                rt.models.set_active(hit["id"])
+                changed.append("切换当前模型到「%s」" % hit["label"])
+            if reasoning_effort is not None:
+                rt.cfg.set("reasoning_effort", eff)
+                changed.append("思考强度=%s" % (eff or "默认"))
+            if ui_theme_mode is not None:
+                ui_mode = str(ui_theme_mode).strip().lower()
+                rt.cfg.set("ui_theme_mode", ui_mode)
+                changed.append("主题=%s" % ui_mode)
+            if temperature is not None:
+                rt.cfg.set("temperature", float(temperature))
+                changed.append("temperature=%s" % float(temperature))
+            if max_tokens is not None:
+                rt.cfg.set("max_tokens", int(max_tokens))
+                changed.append("max_tokens=%d" % int(max_tokens))
+            if system_prompt:
+                rt.cfg.set("system_prompt", str(system_prompt).strip())
+                changed.append("系统提示词")
+
+            rt.cfg.save(rt.config_path)
+            rt.rebuild_llm()
+            if system_prompt:
+                rt.kernel.section("persona", str(system_prompt).strip(), order=0)
+        except ToolError:
+            restore(snap)
+            raise
+        except Exception as exc:
+            restore(snap)
+            raise ToolError("更新配置失败，已回滚到原配置：%s" % exc)
+
+        cb = getattr(ctx, "config_changed_handler", None)
+        if callable(cb):
+            try:
+                cb({"ui_theme_mode": str(ui_theme_mode).strip().lower() if ui_theme_mode else "",
+                    "active_model": rt.models.active_id()})
+            except Exception:
+                pass
+        active = rt.models.active() or {}
+        return json.dumps({
+            "ok": True, "changed": changed,
+            "active_model_id": rt.models.active_id(),
+            "model": rt.cfg.get("model", ""),
+            "provider": rt.cfg.get("provider", ""),
+            "active_label": active.get("label", ""),
+            "config_path": rt.config_path, "backup": backup_path,
+            "note": "配置已保存到用户目录并立即热生效（无需重启），旧配置已自动备份。API Key 已隐藏不回显。",
+        }, ensure_ascii=False)
+
     registered: List[str] = []
     for fn in (read_file, write_file, create_document, list_dir, search_files, grep_text,
                run_command, fetch_url, web_search, python_eval,
                remember, recall, get_time):
         t = registry.register_func(fn, source="builtin")
         registered.append(t.name)
+    t_ask = registry.register_func(ask_user_question, source="builtin")
+    t_ask.description = (
+        "执行中需要用户拍板时弹出选项卡向用户提问（1~4 个问题，每题 2~4 个选项，可单选或多选，用户也可自由输入）。"
+        "适用：收集偏好、消除需求歧义、在多种方案间让用户选择。能根据上下文合理判断或无关紧要的小决定不要滥用。"
+        "推荐选项放第一个。返回 JSON：answers 以问题原文为键、所选 label 为值（多选用逗号连接，自由输入则返回用户原文）；"
+        "若 answers 为空且带 note，表示用户跳过或关闭未作答，不要把它当成选了推荐项，请自行决定且不要重复追问。\n"
+        "注意：调用时请传 questions 数组，每项字段为 question(问题文本)、header(不超过12字分类短标签，可空)、"
+        'options(数组，每项为 {"label": 简短名称, "description": 利弊说明})、multi_select(布尔值，默认 false)。'
+    )
+    t_ask.parameters = {
+        "type": "object",
+        "properties": {
+            "questions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "description": "要向用户提问的问题列表（1~4 个）",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "具体明确的问题文本"},
+                        "header": {"type": "string", "description": "简短分类标签（最多 12 个字，可留空）"},
+                        "options": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 4,
+                            "description": "2~4 个互不相同、有实际意义的选项，不要把其它/Other 写进选项，界面会自动提供自由输入",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string", "description": "简短选项名称（1~8 个字）"},
+                                    "description": {"type": "string", "description": "简短说明这个选项的影响或利弊，可留空"},
+                                },
+                                "required": ["label"],
+                            },
+                        },
+                        "multi_select": {"type": "boolean", "description": "是否允许多选，默认 false"},
+                    },
+                    "required": ["question", "options"],
+                },
+            }
+        },
+        "required": ["questions"],
+    }
+    registered.append(t_ask.name)
+
+    t_cfg = registry.register_func(update_config, name="update_config", source="builtin", risky=True)
+    t_cfg.description = (
+        "查看或修改 MiniAgent 自身配置（供 updateConfig 技能调用，修改前经用户权限确认、自动时间戳备份、写后立即热重载）。"
+        "可改：供应商 provider（新增/更新，密钥只在设置页填写）、供应商下的模型 model、切换当前模型 active_model 或 activate_new_model、"
+        "思考强度 reasoning_effort、界面主题 ui_theme_mode(dark/light)、temperature、max_tokens、system_prompt。"
+        "不可修改：permission_mode 权限模式（请让用户在设置页手动改）、其它任意配置键。返回 JSON 不回显 API Key。"
+    )
+    t_cfg.parameters = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "description": "get 表示只读查看当前脱敏配置；apply（默认）表示应用下面的修改项"},
+            "reasoning_effort": {"type": "string", "description": "思考强度：low / high / max / none，传空字符串恢复服务端默认"},
+            "ui_theme_mode": {"type": "string", "description": "界面颜色模式：dark（深色模式）或 light（浅色模式）"},
+            "temperature": {"type": "number", "description": "采样温度 0~2，不传表示不修改"},
+            "max_tokens": {"type": "integer", "description": "最大输出 token 数 256~32768，不传表示不修改"},
+            "system_prompt": {"type": "string", "description": "系统提示词，不传表示不修改"},
+            "active_model": {"type": "string", "description": "要切换到的模型 id（或唯一的模型名），不传表示不切换"},
+            "activate_new_model": {"type": "boolean", "description": "新增或更新 model 后是否立即设为当前模型，默认 false"},
+            "provider": {
+                "type": "object",
+                "description": "要新增或更新的供应商：{id(编辑时必填，新增可省), name, type(openai/anthropic), api_base}",
+                "properties": {
+                    "id": {"type": "string"}, "name": {"type": "string"},
+                    "type": {"type": "string"}, "api_base": {"type": "string"},
+                },
+            },
+            "model": {
+                "type": "object",
+                "description": "要新增或编辑的模型：{provider_id(所属供应商id), model(模型ID), label(可选显示名), id(编辑时填原id)}",
+                "properties": {
+                    "provider_id": {"type": "string"}, "model": {"type": "string"},
+                    "label": {"type": "string"}, "id": {"type": "string"},
+                },
+            },
+        },
+        "required": [],
+    }
+    registered.append(t_cfg.name)
     LOG.debug("内置工具注册完成: %s", registered)
     return registered
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""LLM 适配层：统一消息格式 + 三种后端（OpenAI 兼容 / Ollama 原生 / Mock）。
+"""LLM 适配层：统一消息格式 + 四种后端（OpenAI 兼容 / Anthropic / Ollama 原生 / Mock）。
 
 只用标准库 urllib，Win7 上不需要额外 DLL。
 """
@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-from .util import LOG, truncate
+from .util import LOG, api_request, truncate
 from .usage import RequestMeter
 
 
@@ -101,7 +101,7 @@ class BaseLLM(object):
         last = None
         timed_out = False
         for attempt in range(attempts):
-            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            req = api_request(url, data=data, headers=headers, method="POST")
             try:
                 return self._open(req, url, ctx)
             except urllib.error.HTTPError as exc:
@@ -141,7 +141,10 @@ class OpenAICompatLLM(BaseLLM):
         if base and not base.endswith("/v1") and "/v1" not in base:
             base = base + "/v1"
         self.base = base
-        self.api_key = cfg.get("api_key") or os.environ.get("OPENAI_API_KEY", "")
+        # 全局 OpenAI 密钥只用于官方地址，不能自动交给自定义供应商。
+        self.api_key = cfg.get("api_key") or ""
+        if not self.api_key and base == "https://api.openai.com/v1":
+            self.api_key = os.environ.get("OPENAI_API_KEY", "")
 
     def _headers(self) -> Dict[str, str]:
         h = {"Content-Type": "application/json"}
@@ -167,7 +170,15 @@ class OpenAICompatLLM(BaseLLM):
         effort = str(self.cfg.get("reasoning_effort", "") or "").strip().lower()
         if effort == "off":
             effort = "none"
-        if effort in ("none", "low", "high", "max"):
+        try:
+            host = (urllib.parse.urlsplit(self.base).hostname or "").lower()
+        except Exception:
+            host = ""
+        if host == "api.openai.com":
+            # OpenAI 官方只认 low / medium / high；内网网关和 DeepSeek 兼容服务保持原样透传。
+            if effort in ("low", "medium", "high"):
+                payload["reasoning_effort"] = effort
+        elif effort in ("none", "low", "high", "max"):
             payload["reasoning_effort"] = effort
         if tools:
             payload["tools"] = tools
@@ -303,12 +314,389 @@ class OpenAICompatLLM(BaseLLM):
 
     def list_models(self) -> List[str]:
         try:
-            req = urllib.request.Request(self.base + "/models", headers=self._headers())
+            req = api_request(self.base + "/models", headers=self._headers())
             with urllib.request.urlopen(req, timeout=min(self.timeout, 20)) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
             return [m.get("id", "") for m in body.get("data", [])]
         except Exception as exc:
             LOG.warning("拉取模型列表失败: %s", exc)
+            return []
+
+
+class AnthropicLLM(BaseLLM):
+    """Anthropic Messages API（Claude 系列）。"""
+
+    name = "anthropic"
+
+    def __init__(self, cfg):
+        BaseLLM.__init__(self, cfg)
+        base = str(cfg.get("api_base", "") or "https://api.anthropic.com").rstrip("/")
+        # 允许只填域名，自动补 /v1（与 OpenAICompatLLM 一致）
+        if base and not base.endswith("/v1") and "/v1" not in base:
+            base = base + "/v1"
+        self.base = base
+        self.api_key = cfg.get("api_key") or ""
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+
+    @staticmethod
+    def _image_block(url: str) -> Dict[str, Any]:
+        url = str(url or "")
+        if url.startswith("data:") and "," in url:
+            header, data = url.split(",", 1)
+            media_type = header[5:].split(";")[0].strip() or "image/png"
+            return {"type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": data}}
+        return {"type": "image", "source": {"type": "url", "url": url}}
+
+    @classmethod
+    def _content_blocks(cls, content: Any) -> List[Dict[str, Any]]:
+        if isinstance(content, list):
+            blocks: List[Dict[str, Any]] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    if isinstance(part, str) and part:
+                        blocks.append({"type": "text", "text": part})
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    text = part.get("text")
+                    text = "" if text is None else str(text)
+                    if text:
+                        blocks.append({"type": "text", "text": text})
+                elif ptype == "image_url":
+                    image_url = part.get("image_url")
+                    url = (image_url.get("url", "") if isinstance(image_url, dict)
+                           else str(image_url or ""))
+                    if url:
+                        blocks.append(cls._image_block(url))
+                elif ptype == "image" and isinstance(part.get("source"), dict):
+                    blocks.append({"type": "image", "source": dict(part["source"])})
+            return blocks
+        text = "" if content is None else str(content)
+        if not text:
+            return []
+        return [{"type": "text", "text": text}]
+
+    @classmethod
+    def _convert_messages(cls, messages: List[Dict[str, Any]]):
+        """OpenAI 风格消息 → (system_text, anthropic_messages)。"""
+        system_parts: List[str] = []
+        out: List[Dict[str, Any]] = []
+        generated = [0]
+
+        def append_msg(role: str, blocks: List[Dict[str, Any]]) -> None:
+            if not blocks:
+                return
+            if out and out[-1]["role"] == role:
+                out[-1]["content"].extend(blocks)
+            else:
+                out.append({"role": role, "content": list(blocks)})
+
+        for m in messages or []:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "user") or "user")
+            content = m.get("content")
+            if role == "system":
+                if isinstance(content, list):
+                    chunks = []
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            piece = part.get("text")
+                            if piece is not None and str(piece):
+                                chunks.append(str(piece))
+                    text = "\n".join(chunks)
+                else:
+                    text = "" if content is None else str(content)
+                if text:
+                    system_parts.append(text)
+                continue
+            if role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": str(m.get("tool_call_id", "") or ""),
+                    "content": str(content if content is not None else ""),
+                }
+                append_msg("user", [block])
+                continue
+            blocks = cls._content_blocks(content)
+            if role == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    name = str(fn.get("name") or tc.get("name") or "")
+                    if not name:
+                        continue
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                    elif isinstance(raw_args, str):
+                        s = raw_args.strip()
+                        if not s:
+                            args = {}
+                        else:
+                            try:
+                                parsed = json.loads(s)
+                            except ValueError:
+                                parsed = {}
+                            args = parsed if isinstance(parsed, dict) else {}
+                    else:
+                        args = {}
+                    tc_id = str(tc.get("id", "") or "").strip()
+                    if not tc_id:
+                        generated[0] += 1
+                        tc_id = "toolu_local_%d" % generated[0]
+                    blocks.append({"type": "tool_use", "id": tc_id,
+                                   "name": name, "input": args})
+            if not blocks:
+                continue
+            append_msg("assistant" if role == "assistant" else "user", blocks)
+        if out and out[0]["role"] != "user":
+            out.insert(0, {"role": "user",
+                           "content": [{"type": "text", "text": "（继续）"}]})
+        return "\n".join(system_parts), out
+
+    @staticmethod
+    def _convert_tool(t: Dict[str, Any]) -> Dict[str, Any]:
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        return {
+            "name": fn.get("name", ""),
+            "description": fn.get("description", "") or "",
+            "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+        }
+
+    @staticmethod
+    def _usage_to_openai(usage: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(usage, dict):
+            return None
+        out: Dict[str, Any] = {
+            "prompt_tokens": sum(usage.get(k) or 0 for k in
+                                 ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+                             if usage.get("input_tokens") is not None else None,
+            "completion_tokens": usage.get("output_tokens"),
+        }
+        if usage.get("cache_read_input_tokens") is not None:
+            out["prompt_cache_hit_tokens"] = usage.get("cache_read_input_tokens")
+        return out
+
+    def chat(self, messages, tools=None, stream=False, on_delta=None, on_reasoning=None,
+             title: bool = False) -> LLMResponse:
+        if not self.base:
+            raise LLMError("未配置 api_base")
+        system_text, anth_messages = self._convert_messages(messages)
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": int(self.cfg.get("max_tokens") or 4096),
+            "messages": anth_messages,
+            "temperature": float(self.cfg.get("temperature", 0.3)),
+            "stream": bool(stream),
+        }
+        if system_text:
+            payload["system"] = system_text
+        if tools:
+            payload["tools"] = [self._convert_tool(t) for t in tools]
+        url = self.base + "/messages"
+        if stream:
+            return self._stream(url, payload, on_delta, on_reasoning)
+        meter = RequestMeter()
+        resp = self._post_json(url, payload, self._headers())
+        try:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        meter.finish(self._usage_to_openai(body.get("usage") if isinstance(body, dict) else None))
+        return self._parse(body)
+
+    def _stream(self, url: str, payload: Dict[str, Any], on_delta, on_reasoning=None) -> LLMResponse:
+        meter = RequestMeter()
+        resp = self._post_json(url, payload, self._headers(), stream=True)
+        content_parts: List[str] = []
+        reasoning: List[str] = []
+        calls: Dict[int, Dict[str, Any]] = {}
+        usage: Dict[str, Any] = {}
+        done = False
+        stop_reason = ""
+        try:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                if line.startswith("event:") or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data:
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except ValueError as exc:
+                    raise LLMError("模型数据格式损坏，本次响应已中止") from exc
+                if not isinstance(chunk, dict):
+                    continue
+                etype = str(chunk.get("type") or "")
+                if etype == "error" or chunk.get("error"):
+                    err = chunk.get("error", chunk)
+                    if isinstance(err, dict):
+                        err = err.get("message") or err.get("type") or err
+                    raise LLMError("模型服务返回错误：%s" % truncate(str(err), 300))
+                if etype == "message_start":
+                    msg = chunk.get("message") or {}
+                    u = msg.get("usage") or {}
+                    for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                        if u.get(key) is not None:
+                            usage[key] = u.get(key)
+                elif etype == "content_block_start":
+                    idx = chunk.get("index", 0)
+                    block = chunk.get("content_block") or {}
+                    btype = block.get("type")
+                    if btype == "tool_use":
+                        calls[idx] = {"id": block.get("id"), "name": block.get("name") or "",
+                                      "parts": []}
+                    elif btype == "text":
+                        piece = block.get("text")
+                        if isinstance(piece, str) and piece:
+                            content_parts.append(piece)
+                            meter.delta({"content": piece})
+                            if on_delta:
+                                on_delta(piece)
+                    elif btype == "thinking":
+                        piece = block.get("thinking")
+                        if isinstance(piece, str) and piece:
+                            reasoning.append(piece)
+                            if on_reasoning:
+                                on_reasoning(piece)
+                elif etype == "content_block_delta":
+                    idx = chunk.get("index", 0)
+                    delta = chunk.get("delta") or {}
+                    dtype = delta.get("type")
+                    if dtype == "text_delta":
+                        piece = delta.get("text") or ""
+                        if piece:
+                            content_parts.append(piece)
+                            meter.delta({"content": piece})
+                            if on_delta:
+                                on_delta(piece)
+                    elif dtype == "input_json_delta":
+                        piece = delta.get("partial_json") or ""
+                        slot = calls.setdefault(idx, {"id": None, "name": "", "parts": []})
+                        if piece:
+                            slot["parts"].append(piece)
+                            meter.delta({"tool_calls": True})
+                    elif dtype == "thinking_delta":
+                        piece = delta.get("thinking") or ""
+                        if piece:
+                            reasoning.append(piece)
+                            if on_reasoning:
+                                on_reasoning(piece)
+                elif etype == "message_delta":
+                    delta = chunk.get("delta") or {}
+                    if delta.get("stop_reason"):
+                        stop_reason = delta.get("stop_reason")
+                    u = chunk.get("usage") or {}
+                    if u.get("output_tokens") is not None:
+                        usage["output_tokens"] = u.get("output_tokens")
+                    if u.get("input_tokens") is not None and "input_tokens" not in usage:
+                        usage["input_tokens"] = u.get("input_tokens")
+                elif etype == "message_stop":
+                    done = True
+                    break
+        except LLMError:
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            raise LLMError("连接中断，模型回复不完整，请重试") from exc
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if not done:
+            raise LLMError("连接中断，模型回复不完整，请重试")
+        meter.finish(self._usage_to_openai(usage))
+        if stop_reason == "max_tokens":
+            raise LLMError("模型回复被截断，请缩小任务范围后重试")
+        tool_calls: List[ToolCall] = []
+        for idx in sorted(calls.keys()):
+            slot = calls[idx]
+            raw = "".join(slot.get("parts") or [])
+            try:
+                args = json.loads(raw) if raw.strip() else {}
+            except ValueError as exc:
+                raise LLMError("工具参数不完整，已取消执行") from exc
+            if not slot.get("name") or not isinstance(args, dict):
+                raise LLMError("工具名称或参数格式错误，已取消执行")
+            call = ToolCall(slot["name"], args, slot.get("id"))
+            call.raw_arguments = raw
+            tool_calls.append(call)
+        return LLMResponse("".join(content_parts), tool_calls,
+                           finish_reason=stop_reason or "",
+                           reasoning_content="".join(reasoning) if reasoning else None)
+
+    @staticmethod
+    def _parse(body: Dict[str, Any]) -> LLMResponse:
+        if not isinstance(body, dict):
+            raise LLMError("响应格式错误: %s" % truncate(body, 300))
+        if body.get("type") == "error" or body.get("error"):
+            err = body.get("error", body)
+            if isinstance(err, dict):
+                err = err.get("message") or err.get("type") or err
+            raise LLMError("模型服务返回错误：%s" % truncate(str(err), 300))
+        stop_reason = str(body.get("stop_reason") or "")
+        if stop_reason == "max_tokens":
+            raise LLMError("模型回复被截断，请缩小任务范围后重试")
+        texts: List[str] = []
+        calls: List[ToolCall] = []
+        for block in body.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                texts.append(str(block.get("text") or ""))
+            elif btype == "tool_use":
+                raw = block.get("input")
+                if isinstance(raw, dict):
+                    args = raw
+                    raw_str = json.dumps(raw, ensure_ascii=False)
+                elif isinstance(raw, str):
+                    raw_str = raw
+                    try:
+                        args = json.loads(raw) if raw.strip() else {}
+                    except ValueError as exc:
+                        raise LLMError("工具参数不完整，已取消执行") from exc
+                    if not isinstance(args, dict):
+                        raise LLMError("工具参数不完整，已取消执行")
+                elif raw is None:
+                    args = {}
+                    raw_str = ""
+                else:
+                    raise LLMError("工具参数不完整，已取消执行")
+                name = str(block.get("name") or "")
+                if not name:
+                    raise LLMError("工具名称或参数格式错误，已取消执行")
+                call = ToolCall(name, args, block.get("id"))
+                call.raw_arguments = raw_str
+                calls.append(call)
+        return LLMResponse("".join(texts), calls, raw=body,
+                           finish_reason=stop_reason)
+
+    def list_models(self) -> List[str]:
+        try:
+            req = api_request(self.base + "/models", headers=self._headers())
+            with urllib.request.urlopen(req, timeout=min(self.timeout, 20)) as resp:
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+            return [m.get("id", "") for m in body.get("data", []) if isinstance(m, dict)]
+        except Exception as exc:
+            LOG.warning("Anthropic 拉取模型列表失败: %s", exc)
             return []
 
 
@@ -512,8 +900,10 @@ def create_llm(cfg, script=None):
     provider = str(cfg.get("provider", "openai_compat")).lower()
     if provider in ("openai_compat", "openai", "deepseek", "compat"):
         return OpenAICompatLLM(cfg)
+    if provider in ("anthropic", "claude"):
+        return AnthropicLLM(cfg)
     if provider in ("ollama", "ollama_native"):
         return OllamaLLM(cfg)
     if provider == "mock":
         return MockLLM(cfg, script=script)
-    raise LLMError("未知 provider: %s（可选 openai_compat / ollama / mock）" % provider)
+    raise LLMError("未知 provider: %s（可选 openai_compat / anthropic / ollama / mock）" % provider)

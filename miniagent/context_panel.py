@@ -12,7 +12,7 @@ from .usage import track
 LABELS = ("系统提示词", "工具定义", "用户消息", "压缩摘要", "系统提醒", "模型回复", "工具结果", "技能",
           "可用空间", "自动压缩缓冲")
 COLORS = ("#b7b7b7", "#bea0cb", "#489dfa", "#e07db9", "#d9bb50", "#50bcc6",
-          "#f88236", "#57bf70", "#474747", "#656565")
+          "#f88236", "#57bf70", "#64748B", "#94A3B8")
 BG = "#262626"
 
 # 对齐 Kimi Code：达到窗口 85% 或逼近预留缓冲线时自动压缩。
@@ -267,17 +267,17 @@ def on_auto_compact_done(app, data):
 
 
 def _compact_card(app, data, after, auto=False):
-    card = tk.Frame(app.text, bg="#FFFFFF", highlightthickness=1, highlightbackground="#CBE6DF",
-                    padx=14, pady=10)
-    head = tk.Frame(card, bg="#FFFFFF")
+    card = tk.Frame(app.text, bg=ui_theme.CARD, highlightthickness=1,
+                    highlightbackground=ui_theme.LINE, padx=14, pady=10)
+    head = tk.Frame(card, bg=ui_theme.CARD)
     head.pack(fill="x")
-    tk.Label(head, text="✓ 已自动压缩上下文" if auto else "✓ 上下文已压缩", bg="#FFFFFF",
-             fg="#0F766E", font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+    tk.Label(head, text="✓ 已自动压缩上下文" if auto else "✓ 上下文已压缩", bg=ui_theme.CARD,
+             fg=ui_theme.BLUE, font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
     before_total = data.get("total_before") or after
     tk.Label(head, text="   对话占用 %s → %s" % (fmt(before_total), fmt(after)),
-             bg="#FFFFFF", fg="#5B7370", font=("Microsoft YaHei UI", 10)).pack(side="left")
+             bg=ui_theme.CARD, fg=ui_theme.MUTED, font=("Microsoft YaHei UI", 10)).pack(side="left")
     ui_theme.flat_button(head, "查看摘要", lambda: show_summary(app, app.root),
-                         bg="#F2F8F6", fg="#0F766E", hover_bg="#E4F5F1",
+                         bg=ui_theme.FIELD_BG, fg=ui_theme.BLUE, hover_bg=ui_theme.BLUE_BG,
                          padx=10, pady=2).pack(side="right", padx=(20, 0))
     app._embed(card)
 
@@ -298,21 +298,22 @@ def show_summary(app, parent):
     win.minsize(520, 340)
     win.grab_set()
     tk.Label(win, text="较早对话已整理为下面的摘要，模型目前看到的是「摘要 + 最近原文」。原聊天记录完整保留。",
-             bg=bg, fg="#45615F", wraplength=490, justify="left", anchor="w",
+             bg=bg, fg=ui_theme.MUTED, wraplength=490, justify="left", anchor="w",
              font=("Microsoft YaHei UI", 10)).pack(fill="x", padx=16, pady=(14, 10))
-    box = tk.Frame(win, bg=card, highlightthickness=1, highlightbackground="#CBE6DF")
+    box = tk.Frame(win, bg=card, highlightthickness=1, highlightbackground=ui_theme.LINE)
     box.pack(fill="both", expand=True, padx=16)
     body = tk.Text(box, width=68, height=14, wrap="word", padx=12, pady=10, bd=0,
-                   highlightthickness=0, bg=card, fg="#1F3330", font=("Microsoft YaHei UI", 11),
-                   spacing1=2, spacing3=2, selectbackground="#A7E8DA")
+                   highlightthickness=0, bg=card, fg=ui_theme.INK, font=("Microsoft YaHei UI", 11),
+                   spacing1=2, spacing3=2, selectbackground=ui_theme.SELECT_BG,
+                   selectforeground=ui_theme.INK)
     body.insert("1.0", app.rt.memory.summary or "（当前没有摘要）")
     body.pack(fill="both", expand=True)
     body.config(state="disabled")
 
     footer = tk.Frame(win, bg=bg)
     footer.pack(fill="x", padx=16, pady=12)
-    ui_theme.flat_button(footer, "关闭", win.destroy, bg=card, fg="#5B7370",
-                         hover_bg="#EAF2F0", border="#D5E5E1", font=("Microsoft YaHei UI", 10),
+    ui_theme.flat_button(footer, "关闭", win.destroy, bg=card, fg=ui_theme.MUTED,
+                         hover_bg=ui_theme.FIELD_BG, border=ui_theme.LINE, font=("Microsoft YaHei UI", 10),
                          padx=14, pady=5).pack(side="right")
     win.protocol("WM_DELETE_WINDOW", win.destroy)
     win.update_idletasks()
@@ -367,9 +368,10 @@ def position(app):
 
 def show(app, last=False):
     dismiss(app)
-    win = tk.Frame(app.root, bg=BG, highlightthickness=1, highlightbackground="#545454")
+    win = tk.Frame(app.root, bg=ui_theme.CARD, highlightthickness=1,
+                   highlightbackground=ui_theme.LINE)
     app.context_popup = win
-    panel = tk.Frame(win, bg=BG, padx=13, pady=9)
+    panel = tk.Frame(win, bg=ui_theme.CARD, padx=13, pady=9)
     panel.pack()
     values = list(app.last_usage if last else app.context_values)
     used = sum(values)
@@ -378,13 +380,14 @@ def show(app, last=False):
     free = max(0, cap - used)
     buffer = min(free, int(cap * .15))
     values.extend([free - buffer, buffer])
-    def label(text, row, column=0, span=1, color="#efefef", size=9, align="w"):
-        tk.Label(panel, text=text, bg=BG, fg=color, font=("Microsoft YaHei UI", size),
+    def label(text, row, column=0, span=1, color=None, size=9, align="w"):
+        tk.Label(panel, text=text, bg=ui_theme.CARD, fg=color or ui_theme.INK,
+                 font=("Microsoft YaHei UI", size),
                  anchor=align).grid(row=row, column=column, columnspan=span, sticky="ew", pady=1)
-    label("上下文", 0, 0, 2, size=11)
+    label("上下文", 0, 0, 2, color=ui_theme.INK, size=11)
     label(("已用约 %.1f%% · 共 %s" % (100 * used / total, fmt(cap))) if cap else
-          "约 %s · 容量未知" % fmt(used), 0, 2, 2, "#c6c6c6", align="e")
-    bar = tk.Canvas(panel, height=7, width=272, bg=BG, highlightthickness=0)
+          "约 %s · 容量未知" % fmt(used), 0, 2, 2, ui_theme.MUTED, align="e")
+    bar = tk.Canvas(panel, height=7, width=272, bg=ui_theme.CARD, highlightthickness=0)
     bar.grid(row=1, column=0, columnspan=4, sticky="ew", pady=8)
     panel.columnconfigure(1, weight=1)
     panel.columnconfigure(2, minsize=68)
@@ -402,23 +405,29 @@ def show(app, last=False):
     for i, n in enumerate(values):
         row = i + 2 + int(i >= 8)
         if i == 8:
-            tk.Frame(panel, bg="#505050", height=1).grid(row=10, columnspan=4, sticky="ew", pady=5)
+            tk.Frame(panel, bg=ui_theme.LINE_SOFT, height=1).grid(row=10, columnspan=4, sticky="ew", pady=5)
         label("■ ", row, color=COLORS[i])
         label(LABELS[i], row)
-        label("~" + fmt(n) if n else "0", row, 2, color="#b9b9b9", align="e")
-        label("%.1f%%" % (100 * n / total) if cap or i < 8 else "—", row, 3, align="e")
-    label(("最近请求" if last else "当前会话") + " · 本地估算，不含云端附件解析量", 13, 0, 4, "#aaa", 8)
+        label("~" + fmt(n) if n else "0", row, 2, color=ui_theme.MUTED, align="e")
+        label("%.1f%%" % (100 * n / total) if cap or i < 8 else "—", row, 3, color=ui_theme.MUTED, align="e")
+    label(("最近请求" if last else "当前会话") + " · 本地估算，不含云端附件解析量", 13, 0, 4,
+          ui_theme.MUTED, 8)
     if not cap:
-        label("比例按已用内容计算", 14, 0, 4, "#aaa", 8)
-    def button(text, row, callback, disabled=False):
-        tk.Button(panel, text=text, relief="flat", bg="#383838", fg="white", activebackground="#505050",
-                  activeforeground="white", command=callback, state="disabled" if disabled else "normal",
+        label("比例按已用内容计算", 14, 0, 4, ui_theme.MUTED, 8)
+    def button(text, row, callback, disabled=False, primary=False):
+        bg = ui_theme.BLUE if primary else ui_theme.FIELD_BG
+        fg = "#FFFFFF" if primary else ui_theme.INK
+        active_bg = ui_theme.BLUE_HOVER if primary else ui_theme.BLUE_BG
+        active_fg = "#FFFFFF" if primary else ui_theme.INK
+        tk.Button(panel, text=text, relief="flat", bg=bg, fg=fg, activebackground=active_bg,
+                  activeforeground=active_fg, disabledforeground=ui_theme.MUTED,
+                  command=callback, state="disabled" if disabled else "normal",
                   font=("Microsoft YaHei UI", 9)).grid(row=row, columnspan=4, sticky="ew", pady=(6, 0))
     if app.last_usage:
         button("返回当前会话" if last else "查看最近请求", 15, lambda: show(app, not last))
     if app.rt.memory.summary:
         button("查看摘要", 16, lambda: show_summary(app, app.root), False)
-    button("压缩上下文", 17, lambda: compact_now(app), app.busy or last)
+    button("压缩上下文", 17, lambda: compact_now(app), app.busy or last, primary=True)
     win.update_idletasks()
     if app.context_popup is win:
         position(app)

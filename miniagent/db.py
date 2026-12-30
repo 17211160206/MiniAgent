@@ -70,6 +70,12 @@ def init_db() -> bool:
         # 老版本会话继续使用配置里的工作目录。
         if "workspace" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}:
             conn.execute("ALTER TABLE sessions ADD COLUMN workspace TEXT DEFAULT ''")
+        session_cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        # 归档与手动命名保护，老库按需补列。
+        if "archived" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0")
+        if "title_custom" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN title_custom INTEGER DEFAULT 0")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS workspaces ("
             "path TEXT PRIMARY KEY, name TEXT DEFAULT '', pinned INTEGER DEFAULT 0, "
@@ -83,20 +89,69 @@ def init_db() -> bool:
         return False
 
 
-def list_sessions(limit: int = 60, query: str = "") -> List[Dict[str, Any]]:
+def _table_columns(conn: Any, table: str) -> Any:
+    return {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table)}
+
+
+def _session_select_sql(conn: Any) -> Any:
+    """兼容缺列的老库：按实际列拼 SELECT，返回 (sql, 是否有 archived 列)。"""
+    cols = _table_columns(conn, "sessions")
+    has_archived = "archived" in cols
+    ws = "s.workspace" if "workspace" in cols else "''"
+    arch = "s.archived" if has_archived else "0"
+    has_messages = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone() is not None
+    if has_messages and "ts" in _table_columns(conn, "messages"):
+        chat = ("COALESCE((SELECT MAX(ts) FROM messages WHERE session_id = s.id), "
+                "s.created_at, s.updated_at, 0)")
+    else:
+        chat = "COALESCE(s.created_at, s.updated_at, 0)"
+    sql = ("SELECT s.id, s.title, s.model, s.updated_at, %s AS ws, %s AS arch, %s AS chat_ts "
+           "FROM sessions s " % (ws, arch, chat))
+    return sql, has_archived
+
+
+def _session_dict(row: Any) -> Dict[str, Any]:
+    return {"id": row[0], "title": row[1] or "新的对话", "model": row[2] or "",
+            "updated_at": row[3] or 0, "workspace": row[4] or "",
+            "chat_ts": float(row[6] or 0), "archived": bool(row[5])}
+
+
+def list_sessions(limit: int = 60, query: str = "", archived: bool = False) -> List[Dict[str, Any]]:
     try:
         conn = _connect()
-        cur = conn.cursor()
-        cur.execute("SELECT id, title, model, updated_at, workspace FROM sessions "
-                    "WHERE instr(lower(title), lower(?)) > 0 OR ? = '' "
-                    "ORDER BY updated_at DESC LIMIT ?", (query, query, int(limit)))
-        rows = cur.fetchall()
-        conn.close()
-        return [{"id": r[0], "title": r[1] or "新的对话", "model": r[2] or "",
-                 "updated_at": r[3] or 0, "workspace": r[4] or ""} for r in rows]
+        try:
+            select_sql, has_archived = _session_select_sql(conn)
+            where = "(instr(lower(COALESCE(s.title, '')), lower(?)) > 0 OR ? = '')"
+            params = [query, query]
+            if has_archived:
+                where += " AND COALESCE(s.archived, 0) = ?"
+                params.append(1 if archived else 0)
+            elif archived:
+                where += " AND 0 = 1"
+            rows = conn.execute(select_sql + "WHERE " + where +
+                                " ORDER BY chat_ts DESC, s.rowid DESC LIMIT ?",
+                                params + [int(limit)]).fetchall()
+        finally:
+            conn.close()
+        return [_session_dict(r) for r in rows]
     except Exception:
         logging.exception("数据库操作失败")
         return []
+
+
+def get_session(sid: str) -> Optional[Dict[str, Any]]:
+    try:
+        conn = _connect()
+        try:
+            select_sql, _ = _session_select_sql(conn)
+            row = conn.execute(select_sql + "WHERE s.id = ? LIMIT 1", (sid,)).fetchone()
+        finally:
+            conn.close()
+        return _session_dict(row) if row else None
+    except Exception:
+        logging.exception("数据库操作失败")
+        return None
 
 
 def normalize_workspace(path: Any) -> str:
@@ -309,15 +364,58 @@ def create_session(title: str = "新的对话", model: str = "", workspace: str 
         return None
 
 
-def rename_session(sid: str, title: str) -> None:
+def rename_session(sid: str, title: str, custom: bool = True) -> None:
+    """改名不刷新 updated_at；custom=True 标记手动命名，后续自动命名不再覆盖。"""
+    value = (title or "")[:80]
     try:
         conn = _connect()
-        conn.execute("UPDATE sessions SET title=?, updated_at=? WHERE id=?",
-                     ((title or "")[:80], time.time(), sid))
-        conn.commit()
-        conn.close()
+        try:
+            has_custom = "title_custom" in _table_columns(conn, "sessions")
+            if custom:
+                if has_custom:
+                    conn.execute("UPDATE sessions SET title=?, title_custom=1 WHERE id=?",
+                                 (value, sid))
+                else:
+                    conn.execute("UPDATE sessions SET title=? WHERE id=?", (value, sid))
+            elif has_custom:
+                conn.execute("UPDATE sessions SET title=? WHERE id=? AND COALESCE(title_custom, 0) != 1",
+                             (value, sid))
+            else:
+                conn.execute("UPDATE sessions SET title=? WHERE id=?", (value, sid))
+            conn.commit()
+        finally:
+            conn.close()
     except Exception:
         logging.exception("数据库操作失败")
+
+
+def set_session_archived(sid: str, archived: bool) -> bool:
+    """归档/取消归档；取消归档时恢复原工作区为可见并展开。"""
+    try:
+        conn = _connect()
+        try:
+            cols = _table_columns(conn, "sessions")
+            if "archived" not in cols:
+                return False
+            ws = ""
+            if "workspace" in cols:
+                row = conn.execute("SELECT workspace FROM sessions WHERE id=?", (sid,)).fetchone()
+                if row is None:
+                    return False
+                ws = row[0] or ""
+            cur = conn.execute("UPDATE sessions SET archived=? WHERE id=?",
+                               (1 if archived else 0, sid))
+            conn.commit()
+            if cur.rowcount == 0:
+                return False
+        finally:
+            conn.close()
+        if not archived and ws:
+            ensure_workspace(ws, unhide=True, expand=True)
+        return True
+    except Exception:
+        logging.exception("数据库操作失败")
+        return False
 
 
 def touch_session(sid: str) -> None:

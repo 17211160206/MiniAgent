@@ -10,7 +10,12 @@ from typing import Any, Dict, List, Optional
 
 from .util import LOG, ensure_parent, read_text, write_text
 
-DEFAULT_HOME = os.path.join(os.path.expanduser("~"), ".miniagent")
+
+def home_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), ".miniagent")
+
+
+DEFAULT_HOME = home_dir()
 
 DEFAULTS: Dict[str, Any] = {
     # ── 模型 ──
@@ -28,6 +33,7 @@ DEFAULTS: Dict[str, Any] = {
     # ── 模型目录（插件化）：为空时自动由上面四个标量包装成一条「默认模型」──
     "models": [],
     "active_model": "",
+    "providers": [],
     # ── 行为 ──
     "system_prompt": "你是 MiniAgent（灵枢），一个务实、高效的本地 AI 助手。"
                      "用中文回答；先给结论再展开；不确定就说不确定，不编造。"
@@ -49,6 +55,8 @@ DEFAULTS: Dict[str, Any] = {
     "onboarding": {"done": False, "preset": ""},
     # ── 界面 ──
     "webui": {"host": "127.0.0.1", "port": 8787, "open_browser": True},
+    # 桌面界面外观：dark=深色模式，light=浅色模式
+    "ui_theme_mode": "dark",
     "log_level": "INFO",
 }
 
@@ -58,6 +66,14 @@ ENV_MAP = {
     "MINIAGENT_MODEL": "model",
     "MINIAGENT_PROVIDER": "provider",
 }
+
+
+def key_needs_reentry(old_base, new_base, old_key, new_key):
+    """换地址时让用户明确输入密钥，连同一路径下的不同网关也要区分。"""
+    def address(value):
+        return str(value or "").strip().rstrip("/")
+    return bool(old_key and not str(new_key or "").strip()
+                and address(old_base) != address(new_base))
 
 
 class Config(object):
@@ -73,6 +89,10 @@ class Config(object):
 
     # ── 基础存取 ──
     def apply_env(self) -> None:
+        base = os.environ.get("MINIAGENT_API_BASE")
+        if base and key_needs_reentry(self.get("api_base"), base, self.get("api_key"),
+                                       os.environ.get("MINIAGENT_API_KEY")):
+            self.set("api_key", "")
         for env_key, cfg_key in ENV_MAP.items():
             val = os.environ.get(env_key)
             if val:

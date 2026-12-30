@@ -18,7 +18,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import DEFAULT_HOME
+from .util import api_request
+from .config import DEFAULT_HOME, key_needs_reentry
 
 # ── 模型来源预设：只给三个选项，避免新手一上来被一堆名词淹没 ──────────
 PRESETS: List[Dict[str, Any]] = [
@@ -212,7 +213,7 @@ def check_setup(cfg: Any) -> Dict[str, Any]:
 
 
 # ── 保存设置 ────────────────────────────────────────────────
-ALLOWED_PROVIDERS = ("mock", "ollama", "openai_compat")
+ALLOWED_PROVIDERS = ("mock", "ollama", "openai_compat", "anthropic")
 SETUP_FIELDS = ("preset", "provider", "model", "api_base", "api_key", "workspace")
 
 
@@ -247,6 +248,10 @@ def apply_setup(cfg: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
         if p["id"] == preset:
             chosen = p
             break
+    target_base = (str(payload.get("api_base") or "").strip()
+                   or (chosen or {}).get("config", {}).get("api_base", cfg.get("api_base")))
+    if key_needs_reentry(cfg.get("api_base"), target_base, cfg.get("api_key"), payload.get("api_key")):
+        return {"ok": False, "message": "服务地址已改变，请重新填写 API Key。"}
     if chosen:
         for k, v in chosen["config"].items():
             # 预设里的 api_key 都是空的：用户只是改模型名时，别把已保存的 Key 冲掉
@@ -266,6 +271,8 @@ def apply_setup(cfg: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     provider = str(cfg.get("provider", "") or "")
     if provider == "openai_compat" and _blank_or_placeholder(cfg.get("api_key")):
         return {"ok": False, "message": "需要填 DeepSeek API Key，才能使用云端模型。"}
+    if provider == "anthropic" and _blank_or_placeholder(cfg.get("api_key")):
+        return {"ok": False, "message": "需要填 Anthropic API Key，才能使用 Claude 模型。"}
 
     cfg.set("onboarding.done", True)
     cfg.set("onboarding.preset", preset or "custom")
@@ -292,13 +299,19 @@ def test_connection(cfg: Any, timeout: int = 5) -> Dict[str, Any]:
     base = str(cfg.get("api_base", "") or "").rstrip("/")
     if not base:
         return {"ok": False, "message": "还没设置服务地址，先在设置里选一个模型来源"}
-    if provider == "ollama":
+    if provider == "anthropic":
+        if not base.endswith("/v1") and "/v1" not in base:
+            base = base + "/v1"
+        url = base + "/models"
+        headers = {"x-api-key": str(cfg.get("api_key", "") or ""),
+                   "anthropic-version": "2023-06-01"}
+    elif provider == "ollama":
         url = base + "/api/tags"
         headers = {}
     else:
         url = base + "/models"
         headers = {"Authorization": "Bearer " + str(cfg.get("api_key", "") or "")}
-    req = urllib.request.Request(url, headers=headers)
+    req = api_request(url, headers=headers)
     try:
         from .llm import BaseLLM
         client = BaseLLM(cfg)
@@ -311,6 +324,9 @@ def test_connection(cfg: Any, timeout: int = 5) -> Dict[str, Any]:
         return {"ok": True, "message": "连上了，可以开始聊天"}
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
+            if provider == "anthropic":
+                return {"ok": False,
+                        "message": "API Key 不正确或没有权限，请检查供应商密钥。"}
             info = humanize_error("HTTP %s" % exc.code, provider)
             return {"ok": False, "message": info["title"] + "。" + info["detail"]}
         # 有些服务不提供 /models 接口，能回 HTTP 就说明网络和地址是通的

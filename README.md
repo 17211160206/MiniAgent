@@ -19,7 +19,9 @@ MiniAgent 是一款为老电脑设计的 Windows 桌面 AI 助手。它能帮你
 
 上面的直链指向 **v0.1.0-beta.1**。两种包都带了 Python，不需要自己配环境。文件名里的 `x86` 表示 32 位。`Source code` 是给开发者看的源码，`.sha256` 是校验文件，日常使用不用下载。
 
-**系统兼容性**　目标系统为 Windows 7 SP1 32 位。目前已在新版 Windows 的 32 位运行环境中测试，尚未在 Windows 7 真机上验证。建议先试便携版，解压后双击「离线自检.bat」，看看最后一行有没有 `RESULT=OK`。
+**新版启动方式（开发版）**　安装版直接从桌面打开。便携版请完整解压 MiniAgent-Portable-x86.zip，双击 MiniAgent.exe，保留旁边的 app 文件夹。重复打开会唤醒已有窗口。上表的 beta.1 下载仍使用旧版启动方式。
+
+**系统兼容性**　目标系统为 Windows 7 SP1 32 位。目前已在新版 Windows 的 32 位运行环境中测试，尚未在 Windows 7 真机上验证。新版可在「设置 → 通用 → 离线自检」检查运行环境，无需 API Key。自检报告保存在用户目录的 .miniagent/selfcheck.txt。
 
 ## 第一次打开
 
@@ -48,7 +50,10 @@ MiniAgent 在本机运行，通过网络调用云端模型。无需在电脑上�
 - **说到一半想换行**，按 `Shift+Enter`。直接按 `Enter` 就会发送。
 - **想接着上次聊**，按 `Ctrl+F` 搜索会话，记得一两个关键词就行。
 - **想给它看文件**，点「添加附件」选 Word 或 Excel 文件。截图可以直接按 `Ctrl+V` 粘贴，能否看懂图片取决于模型。
-- **想先弄清它准备做什么**，勾上「先看计划再执行」。涉及批量修改时，最好先拿副本试一次。
+- **想先弄清它准备做什么**，点输入框左下角的「＋ → 计划」开启计划模式（或按 `Shift+Tab` 切换，再点状态标签可退出）。开启后会先列出执行计划，确认无误再动手；涉及批量修改时，最好先拿副本试一次。文件上传（图片或文档附件）也在「＋ → 文件」里。
+- **换模型或接入其它平台**，在「设置 → 模型服务」添加供应商（支持 OpenAI 兼容格式和 Anthropic 格式），一个供应商下可添加或一键拉取多个模型。点输入框内上方的模型按钮即可打开模型菜单（可切换供应商、在右侧子菜单调整思考强度、底部搜索模型），也可输入 `/model` 唤起菜单、`/provider` 打开供应商管理。其它供应商切换后，文档解析和余额查询等 DeepSeek 专属服务仍只在使用 DeepSeek 官方接口时可用。
+- **让 AI 帮你改配置**，内置 `updateConfig` 技能（输入 `/updateConfig` 或直接说「帮我切换到某个模型 / 添加某个模型供应商 / 改成浅色主题 / 调一下思考强度」即可触发）。它通过专用的 `update_config` 工具修改用户目录 `~/.miniagent/config.json` 中的白名单项，自动备份旧文件并热生效；密钥请在「设置 → 模型服务」中填写，不要发到聊天里。更换服务地址时需重新填写密钥。
+- **整理侧边栏会话**，右键会话（或点右侧 `···`）可重命名、归档或删除；也可以直接双击会话标题改名。手动改过的名字不会再被自动标题覆盖。归档的会话在侧栏标题栏「≡」菜单的「已归档会话」里查看和恢复，恢复后会回到原来的工作目录。会话和工作区分组按最新一轮对话时间排序，置顶的目录仍排在最前。
 
 ### 把常用要求保存为技能
 
@@ -88,7 +93,7 @@ MiniAgent 在本机运行，通过网络调用云端模型。无需在电脑上�
 
 ## 遇到问题
 
-- **便携版双击没反应**，确认整个 ZIP 都已解压，再运行「离线自检.bat」。同目录下的 `selfcheck.txt` 会留下结果。安装版可以从开始菜单找到「离线自检」。
+- **便携版双击没反应**，确认整个 ZIP 都已解压，且 `MiniAgent.exe` 旁边的 `app` 文件夹完整保留。新版可在「设置 → 通用 → 离线自检」生成报告（位于 `%USERPROFILE%\.miniagent\selfcheck.txt`）；上表的 beta.1 旧包则运行包内的「离线自检.bat」，结果保存在同目录 `selfcheck.txt`。
 - **找不到以前的对话**，在资源管理器地址栏输入 `%USERPROFILE%\.miniagent`。会话保存在 `miniagent.db`，设置在 `config.json`，运行日志在 `desktop.log`。备份前请先退出程序。
 - **想反馈问题**，欢迎[提一个 Issue](https://github.com/17211160206/MiniAgent/issues)。写一下系统版本、32 位还是 64 位、点了哪里、看到了什么。贴报错前记得遮住私人信息，尤其别上传配置文件或整个会话数据库。
 
@@ -110,11 +115,11 @@ python desktop.py
 <summary>桌面测试和打包</summary>
 
 ```powershell
-python -m unittest discover -s tests -p "test_desktop*.py"
-python packaging/build_desktop_x86.py --runtime "D:\runtime\python37-x86" --ucrt "D:\runtime\ucrt\x86" --output "MiniAgent-Desktop-x86.zip"
+python -B -E -s -X utf8 tests/desktop_check.py
+python packaging/build_desktop_x86.py --runtime "D:\runtime\python37-x86" --ucrt "D:\runtime\ucrt\x86" --output "MiniAgent-Portable-x86.zip"
 ```
 
-本地打包需要完整的 32 位 Python 3.7.9（含 Tcl/Tk）和 Windows SDK 的 x86 UCRT。请替换示例路径，并使用尚不存在的 ZIP 文件名。打包会包含 `skills/`，请先检查是否混入了私人资料。
+本地打包需要完整的 32 位 Python 3.7.9（含 Tcl/Tk）、Windows SDK 的 x86 UCRT，以及带 C++ x86 编译工具的 Visual Studio（用于编译 `packaging/launcher.c` 生成 `MiniAgent.exe`）。请替换示例路径，并使用尚不存在的 ZIP 文件名。打包会包含 `skills/`，请先检查是否混入了私人资料。安装包用 NSIS 3 编译 `installer/MiniAgent-Win7-x86.nsi`（设置 `MINIAGENT_STAGE` 为解压后的 ZIP 目录，`MINIAGENT_OUTPUT` 为安装包输出路径）。
 
 [GitHub Actions 工作流](.github/workflows/desktop-x86.yml) 支持手动构建。推送版本标签后，工作流会在测试通过后创建 Release 草稿。安装版使用 [NSIS 脚本](installer/MiniAgent-Win7-x86.nsi) 封装干净解压的便携包。
 

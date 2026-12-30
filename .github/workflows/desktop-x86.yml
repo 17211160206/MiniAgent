@@ -38,16 +38,16 @@ jobs:
           $ucrt = Get-Item "$redist\10.*\ucrt\DLLs\x86" -ErrorAction SilentlyContinue |
             Sort-Object { [version]$_.Parent.Parent.Parent.Name } -Descending | Select-Object -First 1
           if (!$ucrt) { throw 'Missing Windows SDK x86 UCRT' }
-          python packaging/build_desktop_x86.py --runtime $runtime --ucrt $ucrt.FullName --output MiniAgent-Desktop-x86.zip
+          python packaging/build_desktop_x86.py --runtime $runtime --ucrt $ucrt.FullName --output MiniAgent-Portable-x86.zip
           if ($LASTEXITCODE) { throw 'Build failed' }
       - name: Test extracted package and write checksum
         shell: pwsh
         run: |
-          $zip = 'MiniAgent-Desktop-x86.zip'
+          $zip = 'MiniAgent-Portable-x86.zip'
           $dir = Join-Path $env:RUNNER_TEMP 'portable'
           python -m zipfile -e $zip $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
-          $exe = 'MiniAgent-Desktop-x86-Setup.exe'
+          $exe = 'MiniAgent-Setup-x86.exe'
           $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
           if (!(Test-Path $nsis)) {
             choco install nsis -y --no-progress
@@ -64,10 +64,14 @@ jobs:
           7z t $exe
           if ($LASTEXITCODE) { throw 'Installer archive check failed' }
           "$((Get-FileHash $exe).Hash)  $exe" | Set-Content "$exe.sha256" -Encoding ascii
-          Push-Location $dir
+          $env:MINIAGENT_SELFTEST = Join-Path $env:RUNNER_TEMP 'launcher.txt'
+          $proc = Start-Process -FilePath "$dir\MiniAgent.exe" -WindowStyle Hidden -PassThru -Wait
+          if ($proc.ExitCode -or !(Select-String -LiteralPath $env:MINIAGENT_SELFTEST -Pattern '^RESULT=OK$')) { throw 'Launcher check failed' }
+          Remove-Item Env:MINIAGENT_SELFTEST
+          Push-Location "$dir\app"
           & .\python\python.exe -B -E -s -X utf8 tests\desktop_check.py
           if ($LASTEXITCODE) { throw 'Offline check failed' }
-          & .\python\python.exe -B -E -s -X utf8 -m unittest discover -s tests -p 'test_desktop*.py'
+          & .\python\python.exe -B -E -s -X utf8 -m unittest discover -s tests -p 'test_*.py'
           if ($LASTEXITCODE) { throw 'Desktop tests failed' }
           Pop-Location
           "$((Get-FileHash $zip).Hash)  $zip" | Set-Content "$zip.sha256" -Encoding ascii
@@ -75,10 +79,10 @@ jobs:
         with:
           name: desktop-x86
           path: |
-            MiniAgent-Desktop-x86.zip
-            MiniAgent-Desktop-x86.zip.sha256
-            MiniAgent-Desktop-x86-Setup.exe
-            MiniAgent-Desktop-x86-Setup.exe.sha256
+            MiniAgent-Portable-x86.zip
+            MiniAgent-Portable-x86.zip.sha256
+            MiniAgent-Setup-x86.exe
+            MiniAgent-Setup-x86.exe.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -96,11 +100,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum -c MiniAgent-Desktop-x86.zip.sha256
-          sha256sum -c MiniAgent-Desktop-x86-Setup.exe.sha256
+          sha256sum -c MiniAgent-Portable-x86.zip.sha256
+          sha256sum -c MiniAgent-Setup-x86.exe.sha256
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft "${flags[@]}" --generate-notes --title "MiniAgent $GITHUB_REF_NAME" \
-            MiniAgent-Desktop-x86.zip MiniAgent-Desktop-x86.zip.sha256 \
-            MiniAgent-Desktop-x86-Setup.exe MiniAgent-Desktop-x86-Setup.exe.sha256
+            MiniAgent-Portable-x86.zip MiniAgent-Portable-x86.zip.sha256 \
+            MiniAgent-Setup-x86.exe MiniAgent-Setup-x86.exe.sha256

@@ -19,15 +19,18 @@ from __future__ import annotations
 
 import os
 import re
+import uuid
 from typing import Any, Dict, List, Optional
 
-from .config import DEFAULT_HOME
+from .config import DEFAULT_HOME, key_needs_reentry
 
 # 一条模型允许出现的字段白名单（防写入任意配置键）
-MODEL_FIELDS = ("id", "label", "provider", "model", "api_base", "api_key", "enabled")
-ALLOWED_PROVIDERS = ("mock", "ollama", "openai_compat")
+MODEL_FIELDS = ("id", "label", "provider", "model", "api_base", "api_key", "enabled",
+                "provider_id")
+PROVIDER_FIELDS = ("id", "name", "type", "api_base", "api_key", "enabled")
+ALLOWED_PROVIDERS = ("mock", "ollama", "openai_compat", "anthropic")
 
-# create_llm 历来接受的别名，统一归一化到三个标准来源
+# create_llm 历来接受的别名，统一归一化到标准来源
 _PROVIDER_ALIASES = {
     "openai": "openai_compat",
     "compat": "openai_compat",
@@ -36,6 +39,19 @@ _PROVIDER_ALIASES = {
     "ollama": "ollama",
     "ollama_native": "ollama",
     "mock": "mock",
+    "anthropic": "anthropic",
+    "claude": "anthropic",
+}
+
+# 供应商类型：只负责协议格式，openai_compat 视为 openai 协议
+_PROVIDER_TYPE_ALIASES = {
+    "openai": "openai",
+    "openai_compat": "openai",
+    "anthropic": "anthropic",
+}
+_PROVIDER_DEFAULT_BASE = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
 }
 
 # id 只允许字母数字 / 点 / 短横 / 下划线，避免拿它拼路径或当命令参数
@@ -130,23 +146,258 @@ class ModelRegistry(object):
         raw_provider = str(item.get("provider", "") or "").strip().lower()
         provider = _PROVIDER_ALIASES.get(raw_provider, "")
         model = str(item.get("model", "") or "").strip()
+        provider_id = str(item.get("provider_id", "") or "").strip()
         if not _ID_RE.match(mid) or not model:
+            return None
+        if provider_id and not _ID_RE.match(provider_id):
             return None
         if raw_provider and not provider:
             return None
+        base = str(item.get("api_base", "") or "").strip()
+        if base and not (base.startswith("http://") or base.startswith("https://")):
+            return None
+        label = str(item.get("label", "") or "").strip()
+        if provider_id:
+            # 挂在供应商下的模型：连接参数由供应商提供，模型本身不落 Key。
+            if not label:
+                label = model
+            return {
+                "id": mid,
+                "label": label,
+                "provider": provider or "",
+                "model": model,
+                "api_base": base,
+                "api_key": "",
+                "enabled": bool(item.get("enabled", True)),
+                "provider_id": provider_id,
+            }
         out = {
             "id": mid,
-            "label": str(item.get("label", "") or "").strip() or mid,
+            "label": label or mid,
             "provider": provider or "openai_compat",
             "model": model,
-            "api_base": str(item.get("api_base", "") or "").strip(),
+            "api_base": base,
             "api_key": str(item.get("api_key", "") or ""),
             "enabled": bool(item.get("enabled", True)),
         }
-        base = out["api_base"]
+        return out
+
+    @staticmethod
+    def _normalize_provider(item: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(item, dict):
+            return None
+        pid = str(item.get("id", "") or "").strip()
+        name = str(item.get("name", "") or "").strip()
+        raw_type = str(item.get("type", "") or "").strip().lower()
+        ptype = _PROVIDER_TYPE_ALIASES.get(raw_type, "")
+        if not _ID_RE.match(pid) or not name or len(name) > 40 or not ptype:
+            return None
+        base = str(item.get("api_base", "") or "").strip()
+        if not base:
+            base = _PROVIDER_DEFAULT_BASE.get(ptype, "")
         if base and not (base.startswith("http://") or base.startswith("https://")):
             return None
+        return {
+            "id": pid,
+            "name": name,
+            "type": ptype,
+            "api_base": base,
+            "api_key": str(item.get("api_key", "") or ""),
+            "enabled": bool(item.get("enabled", True)),
+        }
+
+    @staticmethod
+    def _slugify(name: str) -> str:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "").strip().lower())
+        slug = re.sub(r"-{2,}", "-", slug).strip("-._")
+        return slug[:48].strip("-._")
+
+    def _stored(self, mid: str) -> Optional[Dict[str, Any]]:
+        for e in self._entries:
+            if e["id"] == mid:
+                return e
+        return None
+
+    @staticmethod
+    def _infer_provider_name(provider: str, base: str) -> str:
+        if provider == "mock":
+            return "演示模式"
+        if provider == "ollama":
+            return "Ollama"
+        host = str(base or "").lower()
+        for prefix in ("http://", "https://"):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+                break
+        host = host.split("/", 1)[0]
+        if host == "deepseek.com" or host.endswith(".deepseek.com"):
+            return "DeepSeek"
+        if host == "openai.com" or host.endswith(".openai.com"):
+            return "OpenAI"
+        if host == "anthropic.com" or host.endswith(".anthropic.com"):
+            return "Anthropic"
+        if host.endswith("moonshot.cn"):
+            return "Kimi"
+        if host.endswith("bigmodel.cn"):
+            return "智谱"
+        if host.endswith("siliconflow.cn"):
+            return "SiliconFlow"
+        if host.endswith("dashscope.aliyuncs.com"):
+            return "通义千问"
+        return ""
+
+    def _resolved(self, entry: Any) -> Dict[str, Any]:
+        """把存储态条目解析成实际连接参数（继承供应商的地址 / Key / 协议）。"""
+        if not isinstance(entry, dict):
+            return {}
+        out = dict(entry)
+        pid = str(out.get("provider_id", "") or "").strip()
+        out["provider_id"] = pid
+        if pid:
+            prov = self.get_provider(pid)
+            if prov:
+                ptype = prov.get("type", "openai")
+                out["provider"] = "anthropic" if ptype == "anthropic" else "openai_compat"
+                out["api_base"] = prov.get("api_base", "")
+                out["api_key"] = prov.get("api_key", "")
+                out["provider_name"] = prov.get("name", "")
+            else:
+                ptype = "anthropic" if out.get("provider") == "anthropic" else "openai"
+                out["provider"] = "anthropic" if ptype == "anthropic" else "openai_compat"
+                out["api_base"] = ""
+                out["api_key"] = ""
+                out["provider_name"] = ""
+            out["provider_type"] = ptype
+            return out
+        provider = str(out.get("provider", "") or "")
+        out["provider_name"] = self._infer_provider_name(provider, out.get("api_base", ""))
+        if provider == "anthropic":
+            out["provider_type"] = "anthropic"
+        elif provider == "openai_compat":
+            out["provider_type"] = "openai"
+        else:
+            out["provider_type"] = ""
         return out
+
+    def providers(self) -> List[Dict[str, Any]]:
+        """供应商列表（规范化副本，按配置顺序，跳过坏项）。"""
+        raw = self.cfg.get("providers", [])
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        if isinstance(raw, list):
+            for item in raw:
+                norm = self._normalize_provider(item)
+                if norm and norm["id"] not in seen:
+                    seen.add(norm["id"])
+                    out.append(norm)
+        return out
+
+    def get_provider(self, pid: str) -> Optional[Dict[str, Any]]:
+        want = str(pid or "").strip()
+        if not want:
+            return None
+        for p in self.providers():
+            if p["id"] == want:
+                return p
+        return None
+
+    def upsert_provider(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(item, dict):
+            return {"ok": False, "message": "供应商信息格式不对"}
+        name = str(item.get("name", "") or "").strip()
+        if not name:
+            return {"ok": False, "message": "供应商名称不能为空"}
+        if len(name) > 40:
+            return {"ok": False, "message": "供应商名称不能超过 40 个字符"}
+        raw_type = str(item.get("type", "") or "").strip().lower()
+        ptype = _PROVIDER_TYPE_ALIASES.get(raw_type, "")
+        if not ptype:
+            return {"ok": False, "message": "不认识的供应商类型：%s" % raw_type}
+        base = str(item.get("api_base", "") or "").strip()
+        if not base:
+            base = _PROVIDER_DEFAULT_BASE.get(ptype, "")
+        if not (base.startswith("http://") or base.startswith("https://")):
+            return {"ok": False, "message": "服务地址要以 http:// 或 https:// 开头"}
+        provs = self.providers()
+        existing_ids = set(p["id"] for p in provs)
+        requested = str(item.get("id", "") or "").strip()
+        if requested and _ID_RE.match(requested):
+            pid = requested
+        else:
+            slug = self._slugify(name)
+            if slug and _ID_RE.match(slug):
+                pid = slug
+                suffix = 2
+                while pid in existing_ids:
+                    tail = "-%d" % suffix
+                    pid = slug[:48 - len(tail)] + tail
+                    suffix += 1
+            else:
+                pid = "p_" + uuid.uuid4().hex[:8]
+                while pid in existing_ids:
+                    pid = "p_" + uuid.uuid4().hex[:8]
+        existing = None
+        for p in provs:
+            if p["id"] == pid:
+                existing = p
+                break
+        key = str(item.get("api_key", "") or "")
+        if existing and key_needs_reentry(existing["api_base"], base, existing["api_key"], key):
+            return {"ok": False, "message": "服务地址已改变，请在设置中为新地址重新填写 API Key。"}
+        if not key.strip() and existing:
+            key = existing.get("api_key", "")
+        if "enabled" in item and item.get("enabled") is not None:
+            enabled = bool(item.get("enabled"))
+        elif existing:
+            enabled = bool(existing.get("enabled", True))
+        else:
+            enabled = True
+        norm = {
+            "id": pid,
+            "name": name,
+            "type": ptype,
+            "api_base": base,
+            "api_key": key,
+            "enabled": enabled,
+        }
+        new_list = [norm if p["id"] == pid else p for p in provs]
+        if existing is None:
+            new_list.append(norm)
+        self.cfg.set("providers", new_list)
+        active_stored = self._stored(self.active_id())
+        if active_stored and active_stored.get("provider_id") == pid:
+            self._sync_scalars()
+        self.cfg.save(self.config_path)
+        return {"ok": True, "id": pid, "message": "已保存供应商 %s" % name,
+                "provider": dict(norm), "catalog": self.catalog()}
+
+    def remove_provider(self, pid: str) -> Dict[str, Any]:
+        want = str(pid or "").strip()
+        provs = self.providers()
+        if not any(p["id"] == want for p in provs):
+            return {"ok": False, "message": "没有这个供应商：%s" % pid}
+        self.cfg.set("providers", [p for p in provs if p["id"] != want])
+        kept = [e for e in self._entries if str(e.get("provider_id", "") or "") != want]
+        removed = len(self._entries) - len(kept)
+        self._entries = kept
+        # 顶层字段还指向刚删除的供应商，不能再用它们恢复旧模型。
+        if not self.active_id():
+            fallback = "default" if "default" not in self.ids() else "mock_" + uuid.uuid4().hex[:12]
+            self._entries.append({
+                "id": fallback,
+                "label": "默认模型",
+                "provider": "mock",
+                "model": "演示模式",
+                "api_base": "",
+                "api_key": "",
+                "enabled": True,
+            })
+        self._flush()
+        self._sync_scalars()
+        self.cfg.save(self.config_path)
+        return {"ok": True,
+                "message": "已删除供应商 %s（同时移除 %d 个模型）" % (want, removed),
+                "catalog": self.catalog()}
 
     # ── 查询 ──────────────────────────────────────────────────
     def entries(self) -> List[Dict[str, Any]]:
@@ -158,7 +409,7 @@ class ModelRegistry(object):
     def get(self, mid: str) -> Optional[Dict[str, Any]]:
         for e in self._entries:
             if e["id"] == mid:
-                return dict(e)
+                return self._resolved(e)
         return None
 
     def active_id(self) -> str:
@@ -185,32 +436,36 @@ class ModelRegistry(object):
         """按来源分组的目录，供界面渲染（不回显 Key）。"""
         groups: Dict[str, Dict[str, Any]] = {}
         for e in self._entries:
-            p = e["provider"]
+            resolved = self._resolved(e)
+            p = resolved["provider"]
             if p not in groups:
                 groups[p] = {"provider": p, "label": _PROVIDER_LABELS.get(p, p),
                              "models": []}
-            groups[p]["models"].append(self.public(e))
+            groups[p]["models"].append(self.public(resolved))
         return [groups[k] for k in sorted(groups.keys())]
 
     def list_models(self, provider: Optional[str] = None) -> List[Dict[str, Any]]:
         out = []
         for e in self._entries:
-            if provider and e["provider"] != provider:
+            resolved = self._resolved(e)
+            if provider and resolved["provider"] != provider:
                 continue
-            out.append(self.public(e))
+            out.append(self.public(resolved))
         return out
 
-    @staticmethod
-    def public(entry: Dict[str, Any]) -> Dict[str, Any]:
+    def public(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """对外输出：抹掉 API Key 明文，只保留是否设置过。"""
+        r = self._resolved(entry)
         return {
-            "id": entry["id"],
-            "label": entry["label"],
-            "provider": entry["provider"],
-            "model": entry["model"],
-            "api_base": entry["api_base"],
-            "has_key": bool(entry.get("api_key")),
-            "enabled": bool(entry.get("enabled", True)),
+            "id": r["id"],
+            "label": r["label"],
+            "provider": r["provider"],
+            "provider_id": str(r.get("provider_id", "") or ""),
+            "provider_name": str(r.get("provider_name", "") or ""),
+            "model": r["model"],
+            "api_base": r["api_base"],
+            "has_key": bool(r.get("api_key")),
+            "enabled": bool(r.get("enabled", True)),
             "active": False,  # 由 catalog() 填
         }
 
@@ -265,8 +520,13 @@ class ModelRegistry(object):
         norm = self._normalize(item)
         if not norm:
             return {"ok": False, "message": "模型信息不完整：需要合法的 id、provider 和模型名"}
-        existing = self.get(norm["id"])
-        if existing and not norm.get("api_key"):
+        existing = self._stored(norm["id"])
+        if (existing and not norm.get("provider_id") and "api_base" not in item
+                and existing.get("provider") == norm.get("provider")):
+            norm["api_base"] = existing.get("api_base", "")
+        if existing and not norm.get("provider_id") and not norm.get("api_key"):
+            if key_needs_reentry(existing.get("api_base"), norm["api_base"], existing.get("api_key"), ""):
+                return {"ok": False, "message": "服务地址已改变，请重新填写 API Key。"}
             norm["api_key"] = existing.get("api_key", "")
         replaced = False
         for i, e in enumerate(self._entries):
@@ -324,4 +584,5 @@ _PROVIDER_LABELS = {
     "mock": "演示模式（不联网）",
     "ollama": "本地模型（Ollama）",
     "openai_compat": "云端 / 兼容接口",
+    "anthropic": "Anthropic（Claude）",
 }

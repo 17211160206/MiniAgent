@@ -154,7 +154,8 @@ def _json_type(annotation: Any) -> str:
     except Exception:
         origin = getattr(annotation, "__origin__", None)
     if origin is typing.Union:
-        args = typing.get_args(annotation)
+        get_args = getattr(typing, "get_args", None)
+        args = get_args(annotation) if get_args else getattr(annotation, "__args__", ())
         non_none = [a for a in args if a is not type(None)]
         return _json_type(non_none[0]) if non_none else "string"
     if origin in (list, set, tuple):
