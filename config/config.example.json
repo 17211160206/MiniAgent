@@ -11,6 +11,7 @@
   "output_limit_version": 1,
   "timeout": 120,
   "stream": true,
+  "use_ripgrep": false,
   "fallback_text_protocol": true,
 
   "models": [
@@ -46,7 +47,7 @@
 
   "mode": "standard",
   "permission_mode": "ask",
-  "system_prompt": "你是 MiniAgent（灵枢），一个务实、高效的本地 AI 助手。用中文回答；先给结论再展开；不确定就说不确定，不编造。能调用工具时优先调用工具拿到事实，再回答。",
+  "system_prompt": "你是 MiniAgent，一个务实、高效的本地 AI 助手。用中文回答；先给结论再展开；不确定就说不确定，不编造。能调用工具时优先调用工具拿到事实，再回答。",
   "max_steps": 24,
   "max_tool_output": 8000,
   "workspace": ".",

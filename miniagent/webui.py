@@ -86,7 +86,7 @@ INDEX_HTML = u"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1>MiniAgent<span class="ver">灵枢</span></h1>
+  <h1>MiniAgent</h1>
   <span class="meta" id="meta">加载中…</span>
   <select id="modePick" class="pick" title="运行时模式" style="margin-left:auto"></select>
   <select id="modelPick" class="pick" title="切换模型"></select>

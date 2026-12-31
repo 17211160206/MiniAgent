@@ -186,7 +186,7 @@ class Planner(object):
 
     @staticmethod
     def _guess_args(action: str, text: str) -> Dict[str, Any]:
-        if action in ("read_file", "write_file", "list_dir"):
+        if action in ("read_file", "get_symbols", "write_file", "list_dir"):
             return {"path": text}
         if action in ("search_files", "grep_text"):
             return {"pattern": text}

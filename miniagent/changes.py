@@ -1,5 +1,6 @@
 """桌面任务的本地文件快照。每轮一个库，过期时可以直接释放磁盘。"""
 import difflib
+import heapq
 import hashlib
 import os
 import sqlite3
@@ -127,6 +128,173 @@ def diff(before, after):
             or "仅文件存在状态、编码或换行发生变化。")
 
 
+def line_anchor(number, line):
+    return "%d#%s" % (number, hashlib.sha256(line.encode("utf8")).hexdigest()[:10])
+
+
+def range_anchor(first, last, body):
+    # 行号和区间正文一起校验，模型只需原样回传一个标识。
+    key = "%d-%d" % (first, last)
+    digest = hashlib.sha256((key + "\n" + body).encode("utf8")).hexdigest()
+    return key + "#" + digest[:20]
+
+
+def _range_span(text, token, new):
+    try:
+        first, last = map(int, token.split("#", 1)[0].split("-"))
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("区间锚点格式错误，请原样使用 read_file 返回的 range_anchor")
+    if first < 1 or last < first:
+        raise ValueError("区间行号无效")
+    start = 0
+    for _ in range(first - 1):
+        start = text.find("\n", start) + 1
+        if not start:
+            raise ValueError("区间起点已失效，请重新读取")
+    end = start
+    for _ in range(last - first + 1):
+        if end >= len(text):
+            raise ValueError("区间终点已失效，请重新读取")
+        stop = text.find("\n", end)
+        end = len(text) if stop < 0 else stop + 1
+    original = text[start:end]
+    ending = "\r\n" if original.endswith("\r\n") else "\n" if original.endswith("\n") else ""
+    body = original[:-len(ending)] if ending else original
+    if token != range_anchor(first, last, body.replace("\r\n", "\n")):
+        raise ValueError("区间内容已变化，请重新读取")
+    # 空串删除整段，非空时保留与下一行的分隔符。
+    if new and not new.endswith("\n"):
+        new += ending
+    return start, original, new
+
+
+def _suggest(text, old):
+    # 只提示候选，永远不根据相似度写入。
+    if len(text) > 2000000:
+        return "请用 grep_text 搜索一个有辨识度的片段"
+    lines = text.split("\n")
+    needle = old.split("\n", 1)[0].strip()[:160]
+    if not needle:
+        return "请重新读取并核对空行"
+    candidates = heapq.nlargest(3, range(min(len(lines), 30000)),
+                               key=lambda i: difflib.SequenceMatcher(
+                                   None, needle, lines[i].strip()[:160]).quick_ratio())
+    for i in candidates:
+        if difflib.SequenceMatcher(None, needle, lines[i].strip()[:160]).ratio() >= 0.55:
+            return "相似原文（仅供核对）\n" + "\n".join(
+                "%d|%s" % (n + 1, lines[n][:240]) for n in range(i, min(i + 3, len(lines))))
+    return "请重新读取目标行并核对缩进"
+
+
+def edit_text(path, edits, expected=None, show_diff=False):
+    """全部基于原文定位，通过校验后只写一次。"""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 100:
+        raise ValueError("edits 必须包含 1 到 100 项")
+    original = _read(path)
+    if original is None:
+        raise ValueError("文件不存在，请先搜索确认路径")
+    if expected is not None and _hash(original) != expected:
+        raise ValueError("文件在读取后已变化，请重新读取再编辑")
+    if b"\0" in original:
+        raise ValueError("不能局部编辑二进制文件")
+    try:
+        text = original.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("局部编辑仅支持 UTF-8 文本，请先确认文件编码")
+    # 读取工具返回 LF，匹配时还原文件的换行符，不重排其他行。
+    newline = "\r\n" if "\r\n" in text else "\n"
+    spans = []
+    for index, item in enumerate(edits, 1):
+        if not isinstance(item, dict) or set(item) not in (
+                {"insert_before", "new_string"}, {"insert_after", "new_string"},
+                {"old_string", "new_string"}, {"anchor", "new_string"}, {"range_anchor", "new_string"}):
+            raise ValueError("第 %d 项需提供 old_string、anchor、insert_before、insert_after 或 range_anchor 之一，以及 new_string" % index)
+        new = item["new_string"]
+        if not isinstance(new, str) or "\0" in new:
+            raise ValueError("第 %d 项替换内容必须是文本" % index)
+        new = new.replace("\r\n", "\n").replace("\n", newline)
+        if "range_anchor" in item:
+            pos, old, new = _range_span(text, item["range_anchor"], new)
+        elif "old_string" not in item:
+            action = next(key for key in item if key != "new_string")
+            anchor = str(item[action])
+            number = int(anchor.split("#", 1)[0])
+            pos = 0
+            for _ in range(number - 1):
+                pos = text.find("\n", pos) + 1
+                if not pos:
+                    break
+            end = text.find("\n", pos)
+            old = text[pos:end if end >= 0 else len(text)].rstrip("\r")
+            if (number < 1 or (number > 1 and not pos) or pos >= len(text)
+                    or anchor != line_anchor(number, old)):
+                raise ValueError("第 %d 项行锚点已失效，请重新读取" % index)
+            if action != "anchor":
+                if not new:
+                    raise ValueError("第 %d 项插入内容不能为空" % index)
+                # 插入完整行，文件末行本来没有换行时保留这一习惯。
+                if new.endswith(newline):
+                    new = new[:-len(newline)]
+                if action == "insert_after" and end < 0:
+                    pos = len(text)
+                    new = newline + new
+                else:
+                    if action == "insert_after":
+                        pos = end + 1
+                    new += newline
+                old = ""
+        else:
+            old = item["old_string"]
+            if not isinstance(old, str) or not old:
+                raise ValueError("第 %d 项原文必须是非空字符串" % index)
+            old = old.replace("\r\n", "\n").replace("\n", newline)
+            pos = text.find(old)
+            if pos < 0:
+                raise ValueError("第 %d 项未找到原文，未写入。%s" % (index, _suggest(text, old)))
+            other = text.find(old, pos + 1)
+            if other >= 0:
+                raise ValueError("第 %d 项存在多处匹配（第 %d、%d 行），请增加相邻行" %
+                                 (index, text.count("\n", 0, pos) + 1, text.count("\n", 0, other) + 1))
+        if old == new:
+            raise ValueError("第 %d 项替换前后相同，未写入" % index)
+        spans.append((pos, pos + len(old), new))
+    spans.sort()
+    pieces = []
+    locations = []
+    line = 1
+    cursor = 0
+    previous = -1
+    for start, end, replacement in spans:
+        if start < cursor or start == previous:
+            raise ValueError("修改范围重叠，请合并相邻修改后重试")
+        line += text.count("\n", cursor, start)
+        end_line = line + text.count("\n", start, end)
+        if end > start and text[end - 1] == "\n":
+            end_line -= 1
+        locations.append(str(line) if line == end_line else "%d-%d" % (line, end_line))
+        line += text.count("\n", start, end)
+        pieces.extend((text[cursor:start], replacement))
+        previous, cursor = start, end
+    pieces.append(text[cursor:])
+    encoding = "utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8"
+    result = "".join(pieces).encode(encoding)
+    if len(result) > LIMIT:
+        raise ValueError("写入后将超过 64 MB")
+    preview = diff(original, result) if show_diff else ""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(result)
+        os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
+        if _read(path) != original:
+            raise ValueError("文件已变化，未覆盖，请重新读取")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return locations, _hash(result), preview
+
+
 def write_preview(root, args):
     path = os.path.abspath(os.path.join(root, args["path"]))
     if not is_within(root, path):
@@ -200,7 +368,7 @@ def _finish(conn, paths, indirect, warn):
 def capture(tool, args):
     task = getattr(_local, "task", None)
     indirect = tool.name in ("run_command", "python_eval")
-    if not task or tool.source != "builtin" or (not indirect and tool.name not in ("write_file", "create_document")):
+    if not task or tool.source != "builtin" or (not indirect and tool.name not in ("write_file", "edit_file", "create_document")):
         yield
         return
     mid, root, warn = task

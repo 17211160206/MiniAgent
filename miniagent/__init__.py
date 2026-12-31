@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MiniAgent（灵枢）—— 可在 Windows 7 / 8.1 上运行的轻量级可扩展 AI Agent。
+"""MiniAgent —— 可在 Windows 7 / 8.1 上运行的轻量级可扩展 AI Agent。
 
 设计约束：
 1. 只用 Python 标准库（requests 为可选加速依赖），Python 3.8+ 可跑；

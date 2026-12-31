@@ -35,6 +35,13 @@ class SessionArchiveDbTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_broken_protocol_meta_keeps_messages(self):
+        sid = db.create_session("损坏元数据", "model-x", "")
+        db.add_message(sid, "user", "问题")
+        db.add_message(sid, "assistant", "答复")
+        self._execute("UPDATE messages SET meta=? WHERE session_id=?", ('{"protocol":', sid))
+        self.assertEqual([r["content"] for r in db.recent_messages(sid, 10)], ["问题", "答复"])
+
     def test_archive_and_unarchive_lists(self):
         sid = db.create_session("会话一", "model-x", "")
         keep = db.create_session("会话二", "model-x", "")

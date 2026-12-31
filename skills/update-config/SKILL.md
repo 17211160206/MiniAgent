@@ -31,7 +31,8 @@ description: 查看或修改 MiniAgent 自身配置（模型供应商、API Key�
    - 添加新供应商：`provider={"name":"名称","type":"openai 或 anthropic","api_base":"https://..."}`。返回值或只读查询可看到新供应商的 `id`。
    - 在供应商下加模型并立即切换过去：`model={"provider_id":"供应商id","model":"模型ID","label":"可选显示名"}`，同时传 `activate_new_model=true`。
    - 切换到已有模型：`active_model="模型id"`。
-   - 改思考强度 / 主题 / 参数：`reasoning_effort="low|high|max|none"`（空字符串恢复默认）、`ui_theme_mode="dark|light"`、`temperature=0.3`、`max_tokens=4096`、`system_prompt="..."`（可多项一起传）。
+   - 改思考强度时，用 get 返回的 `active_model_id` 定位当前模型，`reasoning_effort` 从 `available_efforts` 原样选取。切换时按目标模型校验，`max` 与 `xhigh` 不互换，空字符串恢复默认。
+   - 改主题或参数可传 `ui_theme_mode="dark|light"`、`temperature=0.3`、`max_tokens=4096`、`system_prompt="..."`（可多项一起传）。
    - 工具执行时若权限模式要求确认，会先向用户展示本次修改内容。工具内部已完成：**参数预检 → 把旧 `config.json` 复制到 `~/.miniagent/backups/config-时间戳.bak` → 校验写入 → 重建模型后端热生效**，无需重启程序；若中途失败会自动回滚原配置。
 3. **向用户汇报结果**：简明说明改了什么、当前生效的模型是哪个；不用让用户手动去改文件或重启。
 

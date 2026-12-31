@@ -97,9 +97,36 @@ class Runtime(object):
             self.rebuild_llm()
         return result
 
-    def save_model(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        result = self.models.upsert(item)
+    def save_model(self, item: Dict[str, Any], user_edit: bool = False) -> Dict[str, Any]:
+        result = self.models.upsert(item, user_edit=user_edit)
         if result.get("ok"):
+            self.rebuild_llm()
+        return result
+
+    def import_models(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        result = self.models.upsert_many(items)
+        if result.get("ok"):
+            self.rebuild_llm()
+        return result
+
+    def refresh_models_metadata(self, provider_id: str, info_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+        updated = self.models.apply_metadata(provider_id, info_list)
+        self.rebuild_llm()
+        return {"ok": True, "updated": updated, "catalog": self.models.catalog()}
+
+    def set_model_effort(self, code: str) -> Dict[str, Any]:
+        """设置当前模型的思考档位：同时更新当前模型记忆和全局标量。"""
+        code = str(code or "").strip().lower()
+        if code == "off":
+            code = "none"
+        mid = self.models.active_id()
+        result = self.models.set_effort(mid, code)
+        if result.get("ok"):
+            self.cfg.set("reasoning_effort", str(result.get("effort", "") or ""))
+            try:
+                self.cfg.save(self.config_path)
+            except Exception:
+                pass
             self.rebuild_llm()
         return result
 

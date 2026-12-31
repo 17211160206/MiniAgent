@@ -89,6 +89,7 @@ class OfficeTests(unittest.TestCase):
         app = d.DesktopApp.__new__(d.DesktopApp)
         app.root, app.rt, app.busy = root, self.ctx, False
         app.text = d.tk.Text(root)
+        app._bubble_font = d.tkfont.Font(root=root, font=("Microsoft YaHei UI", 11))
         app.last_reply = "# 周报\n**进度** & 预算"
         app._rich_answer("|编号|金额|\n|---|---|\n|001|15.2|")
         word, sheet = self.folder / "报告.docx", self.folder / "报价.xlsx"

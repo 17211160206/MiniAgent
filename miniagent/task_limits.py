@@ -1,6 +1,7 @@
 """桌面普通对话的单次任务保护。每次发送独立计数。"""
 import json
 import math
+import os
 from collections import deque
 
 from .context import estimate
@@ -15,7 +16,10 @@ def settings(values):
     result = {}
     for key, label in FIELDS:
         try:
-            value = (int if key == "rounds" else float)(values.get(key, 0))
+            raw = values.get(key, 0)
+            if isinstance(raw, bool) or (key == "rounds" and isinstance(raw, float) and not raw.is_integer()):
+                raise ValueError
+            value = (int if key == "rounds" else float)(raw)
             if value < 0 or not math.isfinite(value):
                 raise ValueError
         except (ValueError, TypeError, OverflowError):
@@ -32,9 +36,28 @@ def failed(result):
         result.startswith("[退出码 ") and not result.startswith("[退出码 0]"))
 
 
+def load_settings(cfg):
+    # 每轮只读一次，旧版配置在没有独立文件时仍然生效。
+    legacy = cfg.get("task_limits", {}) or {}
+    target = getattr(cfg, "config_target", None) or getattr(cfg, "path", None)
+    if not target:
+        return settings(legacy)
+    path = os.path.join(os.path.dirname(target), "task_limits.json")
+    try:
+        with open(path, encoding="utf-8-sig") as stream:
+            values = json.load(stream)
+        if not isinstance(values, dict) or set(values).difference(dict(FIELDS)):
+            raise ValueError("请使用包含任务保护字段的 JSON 对象")
+        return settings({**legacy, **values})
+    except FileNotFoundError:
+        return settings(legacy)
+    except (OSError, ValueError) as exc:
+        raise ValueError("请检查 %s：%s" % (path, exc)) from exc
+
+
 class Guard:
     def __init__(self, cfg):
-        self.options = settings(cfg.get("task_limits", {}) or {})
+        self.options = load_settings(cfg)
         self.cost = 0
         self.reported = False
         self.reason = ""
@@ -58,7 +81,7 @@ class Guard:
                 pending[call["id"]] = (fn.get("name"), json.dumps(args, sort_keys=True, ensure_ascii=False))
             key = pending.pop(msg.get("tool_call_id"), None)
             result = msg.get("content") or ""
-            if key and key[0] not in ("update_plan", "list_dir", "read_file", "search_files", "grep_text",
+            if key and key[0] not in ("update_plan", "list_dir", "read_file", "search_files", "grep_text", "get_symbols",
                                       "use_skill", "skill_reference", "get_time") and not failed(result) and not result.startswith("未执行"):
                 self.protected[key] = result[:2000]
 

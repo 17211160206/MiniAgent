@@ -140,6 +140,26 @@ class Registry(object):
         except Exception as exc:
             LOG.exception("工具 %s 执行异常", name)
             return "异常：%s: %s" % (type(exc).__name__, exc)
+        # 最外层也有输出上限。不能把未完整展示的区间标识交给模型。
+        if (tool.source == "builtin" and name == "read_file" and max_output and len(result) > max_output
+                and any(arguments.get(k) for k in ("hashline", "line_numbers", "include_info", "symbol"))):
+            content, _, footer = result.rpartition("\n")
+            span = re.search(r" \| (\d+)-\d+/(\d+) 行 \| ", footer)
+            if span:
+                first, total = map(int, span.groups())
+                note = "...[已截断 从第 %d 行开始，共 %d 行，请减小 limit]" % (first, total)
+                budget = max_output - len(note) - 1
+                if budget <= 0:
+                    return note[:max_output]
+                end = content.rfind("\n", 0, budget + 1)
+                return content[:end if end > 0 else budget] + "\n" + note
+        if (tool.source == "builtin" and name in ("grep_text", "search_files", "get_symbols")
+                and max_output and len(result) > max_output):
+            note = "[已截断，请用 query 筛选]" if name == "get_symbols" else "[已截断，请缩小文件范围或改用 files 模式]"
+            if max_output <= len(note):
+                return note[:max_output]
+            end = result.rfind("\n", 0, max_output - len(note))
+            return result[:end] + "\n" + note if end > 0 else note
         return truncate(result, max_output)
 
 

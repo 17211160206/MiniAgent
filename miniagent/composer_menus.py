@@ -5,11 +5,57 @@ import tkinter as tk
 from typing import Any, Dict, List, Optional
 
 from . import ui_theme
+from .models import effort_codes
 
 
 # 顶栏「思考」下拉：显示文字对应配置里的 reasoning_effort 取值。
 EFFORT_CHOICES = [("思考·低", "low"), ("思考·高（默认）", "high"),
                   ("思考·最强", "max"), ("思考·关闭", "none")]
+
+EFFORT_TEXT = {"none": "关闭", "minimal": "极简", "low": "低", "medium": "中",
+               "high": "高", "xhigh": "超高", "max": "最强"}
+EFFORT_LABEL_BY_CODE = {"low": "思考·低", "medium": "思考·中", "high": "思考·高（默认）",
+                        "max": "思考·最强", "none": "思考·关闭", "minimal": "思考·极简",
+                        "xhigh": "思考·超高"}
+EFFORT_DESC = {
+    "none": "关闭：不进行额外思考，直接作答。",
+    "minimal": "极简：最少思考开销，极速响应。",
+    "low": "低：更快给出回答，适合简单直接的问题。",
+    "medium": "中：均衡推理深度与响应速度。",
+    "high": "高：更强的思考强度，兼顾速度与深度。",
+    "xhigh": "超高：高强度推理，适合复杂分析。",
+    "max": "最强：深度推理，适合复杂难题和多步任务。",
+}
+
+
+def effort_choices_for_model(entry: Optional[Dict[str, Any]]) -> List[tuple]:
+    """按模型 thinking 能力生成 [(短标签, code)]；未显式声明时返回默认四档。"""
+    t = (entry or {}).get("thinking")
+    default = t.get("default_effort") if isinstance(t, dict) else "high"
+    choices = []
+    for code in effort_codes(entry):
+        label = EFFORT_TEXT[code] + ("（默认）" if code == default else "")
+        if code == "high" and isinstance(t, dict) and not t.get("efforts"):
+            label = "开启（默认）"
+        choices.append((label, code))
+    return choices
+
+
+def effective_effort_code(entry: Optional[Dict[str, Any]], global_effort: Any = "") -> str:
+    """返回当前模型实际生效且受支持的思考档位 code；不支持思考时返回空字符串。"""
+    codes = [c for _l, c in effort_choices_for_model(entry)]
+    if not codes:
+        return ""
+    code = str((entry or {}).get("effort") or global_effort or "").strip().lower()
+    if code == "off":
+        code = "none"
+    if code in codes:
+        return code
+    t = (entry or {}).get("thinking")
+    d_eff = t.get("default_effort") if isinstance(t, dict) else None
+    if d_eff in codes:
+        return d_eff
+    return codes[0]
 
 
 def _provider_label(provider: str) -> str:
@@ -44,10 +90,14 @@ class ModelMenu(object):
             w.bind("<Leave>", lambda e: self.btn.configure(bg=ui_theme.FIELD_BG))
         self.refresh_trigger()
 
+    def _active_entry(self) -> Dict[str, Any]:
+        try:
+            return self.app.rt.models.active() or {}
+        except Exception:
+            return {}
+
     def _effort_code(self) -> str:
-        code = str(self.app.rt.cfg.get("reasoning_effort", "") or "").strip().lower()
-        if code == "off":
-            code = "none"
+        code = effective_effort_code(self._active_entry(), self.app.rt.cfg.get("reasoning_effort", ""))
         return code or "high"
 
     def refresh_trigger(self):
@@ -61,8 +111,10 @@ class ModelMenu(object):
                 label = "离线演示" if self.app.rt.cfg.get("provider") == "mock" else (label or "选择模型")
             if len(label) > 14:
                 label = label[:13] + "…"
-            e_short = {"low": "低", "high": "高", "max": "最强", "none": "关"}.get(self._effort_code(), "高")
-            text = "%s · %s" % (label, e_short)
+            e_short = {"low": "低", "high": "高", "max": "最强", "none": "关",
+                       "medium": "中", "minimal": "简", "xhigh": "超"}.get(self._effort_code(), "高")
+            t = self._active_entry().get("thinking")
+            text = label if (isinstance(t, dict) and not t.get("supported")) else "%s · %s" % (label, e_short)
             self._icon = ui_theme.icon_image("sparkle", ui_theme.BLUE, 14)
             self.wrap.configure(bg=ui_theme.CARD)
             self.btn.configure(image=self._icon, text=" " + text + " ▾")
@@ -185,8 +237,8 @@ class ModelMenu(object):
         if cur_key in gmap:
             pname = gmap[cur_key]["name"]
             self._prov_row._val_lbl.configure(text=(pname[:14] + "…") if len(pname) > 15 else pname)
-        e_map = {"low": "低", "high": "高", "max": "最强", "none": "关"}
-        self._effort_row._val_lbl.configure(text=e_map.get(self._effort_code(), "高"))
+        t = self._active_entry().get("thinking")
+        self._effort_row._val_lbl.configure(text="不支持" if (isinstance(t, dict) and not t.get("supported")) else EFFORT_TEXT.get(self._effort_code(), "高"))
         ui_theme.auto_round(pop)
         self._position_pop()
         pop.bind("<Destroy>", self._on_pop_destroy, add="+")
@@ -376,15 +428,20 @@ class ModelMenu(object):
                 self._fly_row(box, g["name"], sel, lambda k=g["key"]: self._pick_group(k))
         else:
             code = self._effort_code()
-            desc = {"low": "低：更快给出回答，适合简单直接的问题。",
-                    "high": "高：默认思考强度，兼顾速度与深度。",
-                    "max": "最强：深度推理，适合复杂难题和多步任务。",
-                    "none": "关闭：不进行额外思考，直接作答。"}.get(code, "默认思考强度。")
-            tk.Label(box, text=desc, font=("Microsoft YaHei UI", 8), bg=ui_theme.CARD, fg=ui_theme.MUTED,
-                     wraplength=200, justify="left", anchor="w", padx=8, pady=4).pack(fill="x")
-            for label, c in EFFORT_CHOICES:
-                short = label.replace("思考·", "")
-                self._fly_row(box, short, c == code, lambda cc=c: self._pick_effort(cc))
+            pairs = effort_choices_for_model(self._active_entry())
+            if not pairs:
+                tk.Label(box, text="当前模型不支持深度思考。如需开启，请在模型编辑中勾选「支持思考」。",
+                         font=("Microsoft YaHei UI", 8), bg=ui_theme.CARD, fg=ui_theme.MUTED,
+                         wraplength=210, justify="left", anchor="w", padx=8, pady=8).pack(fill="x")
+            else:
+                desc = EFFORT_DESC.get(code, "当前模型默认思考强度。")
+                t_cfg = self._active_entry().get("thinking")
+                if isinstance(t_cfg, dict) and not t_cfg.get("efforts") and len(pairs) == 2 and pairs[0][1] == "high":
+                    desc = "当前模型支持开关式思考，可选择开启或使用关闭思考作答。"
+                tk.Label(box, text=desc, font=("Microsoft YaHei UI", 8), bg=ui_theme.CARD, fg=ui_theme.MUTED,
+                         wraplength=200, justify="left", anchor="w", padx=8, pady=4).pack(fill="x")
+                for short, c in pairs:
+                    self._fly_row(box, short, c == code, lambda cc=c: self._pick_effort(cc))
             fly.update_idletasks()
         self._position_flyout(anchor)
 

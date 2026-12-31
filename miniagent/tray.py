@@ -88,26 +88,6 @@ class Tray:
             return 0
         return self.user.CallWindowProcW(self.old, hwnd, msg, wp, lp)
 
-    def menu(self):
-        u = self.user
-        u.CreatePopupMenu.restype = w.HMENU
-        u.AppendMenuW.argtypes = [w.HMENU, w.UINT, c.c_size_t, w.LPCWSTR]
-        u.TrackPopupMenu.argtypes = [w.HMENU, w.UINT, c.c_int, c.c_int, c.c_int, w.HWND, c.c_void_p]
-        u.DestroyMenu.argtypes = [w.HMENU]
-        menu = u.CreatePopupMenu()
-        if not menu:
-            return "show"
-        try:
-            for i, label in enumerate(("打开 MiniAgent", "任务中心", "定时任务", "退出 MiniAgent"), 1):
-                u.AppendMenuW(menu, 0, i, label)
-            point = w.POINT()
-            u.GetCursorPos(c.byref(point))
-            u.SetForegroundWindow(self.data.window)
-            choice = u.TrackPopupMenu(menu, 0x102, point.x, point.y, 0, self.data.window, None)
-            return {1: "show", 2: "tasks", 3: "cron", 4: "exit"}.get(choice)
-        finally:
-            u.DestroyMenu(menu)
-
     def close(self):
         d = self.data
         if d.window:

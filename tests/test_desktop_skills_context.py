@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 import time
 import zipfile
 from pathlib import Path
@@ -36,6 +37,42 @@ def pump_until(app, predicate, timeout=4.0):
 class FeatureTests(unittest.TestCase):
     setUp = workspace.WorkspaceTests.setUp
     make_app = workspace.WorkspaceTests.make_app
+
+    def test_transfer_dialog(self):
+        app = self.make_app()
+        lib = app.rt.skills
+        skill_panel.save(lib, TEXT)
+        lib.toggle("daily-report")
+        app.root.deiconify()
+        app.root.update()
+        panel = app.open_skills().skill_panel
+        panel.win.deiconify()
+        panel.win.geometry("940x620")
+        app.root.update()
+        for title in ("导入 ▾", "导出", "创建技能"):
+            btn = next(w for w in widgets(panel.frame) if isinstance(w, d.ui_theme.FlatButton)
+                       and w.cget("text") == title)
+            self.assertGreaterEqual(btn.winfo_width(), btn.winfo_reqwidth())
+        path = self.base / "backup.zip"
+        def press(title):
+            dialog = next(w for w in panel.win.winfo_children() if isinstance(w, d.tk.Toplevel)
+                          and w.title() in ("导出技能", "导入预览"))
+            dialog.after(1500, dialog.destroy)
+            click(dialog, title)
+        with patch("tkinter.filedialog.asksaveasfilename", return_value=str(path)), \
+                patch("tkinter.messagebox.askyesno", return_value=False):
+            app.root.after(100, press, "导出所选")
+            panel.export_skills()
+        self.assertTrue(path.exists())
+        (lib.user_dir / "daily-report").rename(self.base / "saved")
+        lib.toggle("daily-report")
+        lib.load()
+        with patch("tkinter.filedialog.askopenfilename", return_value=str(path)), \
+                patch("tkinter.messagebox.showinfo"):
+            app.root.after(100, press, "确认导入")
+            panel.import_file(False)
+        self.assertIn("daily-report", lib.disabled)
+        self.assertIn("daily-report", lib._skills)
 
     def test_zip_selection_and_reload(self):
         app = self.make_app()
@@ -83,17 +120,23 @@ class FeatureTests(unittest.TestCase):
         root.mkdir(parents=True)
         entry = root / "SKILL.md"
         entry.write_text(TEXT.replace("daily-report", "container-packing"), encoding="utf8")
+        (lib.user_dir / "single.md").write_text(TEXT.replace("daily-report", "single"), encoding="utf8")
         lib.load()
         run = app.rt.registry.execute
+        self.assertIn("use_skill", run("skill_reference", dict(name="single")))
+        self.assertIn("可用", run("skill_reference", dict(name="missing")))
         name = root.name
         self.assertIn("无需再列目录", lib.instructions(name))
         self.assertEqual(run("list_dir", dict(path=str(root))), "SKILL.md")
-        self.assertEqual(run("skill_reference", dict(name=name)), "SKILL.md")
+        listing = run("skill_reference", dict(name=name))
+        self.assertIn(str(root), listing)
+        self.assertEqual(listing.splitlines()[-1], "SKILL.md")
         folder = root / "references"
         folder.mkdir()
         ref = folder / "规则.md"
         ref.write_text("资料", encoding="utf8")
         self.assertIn("references", lib.instructions(name))
+        self.assertIn("references/", run("skill_reference", dict(name=name)))
         self.assertIn("references/规则.md", run("list_dir", dict(path=str(root), recursive=True)))
         self.assertIn("资料", run("read_file", dict(path=str(ref))))
         self.assertIn("拒绝", run("write_file", dict(path=str(ref), content="覆盖")))
@@ -147,25 +190,38 @@ class FeatureTests(unittest.TestCase):
         self.assertIs(win.pages["skills"].winfo_toplevel(), win)
         self.assertFalse(app.busy)
         win.nav["model"].invoke()
-        win.model_var.set("unsaved-model")
+        panel = win.provider_workspace
+        original = app.rt.cfg.get("model")
         win.nav["general"].invoke()
         self.assertEqual(win.active_page, "general")
         self.assertIs(app.open_skills(), win)
         self.assertEqual(win.active_page, "skills")
-        self.assertEqual(win.model_var.get(), "unsaved-model")
+        self.assertIs(win.provider_workspace, panel)
         self.assertEqual(len(win.pages), 3)
-        win.nav["limits"].invoke()
-        self.assertEqual(win.active_page, "limits")
-        entry = next(w for w in widgets(win.pages["limits"]) if isinstance(w, d.ttk.Entry))
-        self.assertEqual(entry.get(), "0")
-        entry.delete(0, "end")
-        entry.insert(0, "50")
-        with patch.object(d.messagebox, "showinfo"):
-            click(win.pages["limits"], "保存设置")
-        self.assertEqual(d.Config.load(app.rt.config_path).get("task_limits")["rounds"], 50)
+        self.assertNotIn("limits", win.nav)
         click(win, "  关闭设置")
         self.assertIsNone(app.wizard)
-        self.assertNotEqual(app.rt.cfg.get("model"), "unsaved-model")
+        self.assertEqual(app.rt.cfg.get("model"), original)
+
+    def test_creator_keeps_existing_chat_on_cancel_or_failure(self):
+        app = self.make_app()
+        lib = app.rt.skills
+        lib.directory = str(Path(d.__file__).parent / "skills")
+        lib.load()
+        lib.toggle("skill-creator")
+        win = app.open_skills()
+        old = app.current_sid
+        app.input.insert("1.0", "继续写")
+        with patch("tkinter.messagebox.askyesno", return_value=False):
+            click(win, "创建技能")
+        self.assertIsNone(lib.get("skill-creator"))
+        with patch("tkinter.messagebox.askyesno", return_value=True), patch.object(app, "new_chat"):
+            click(win, "创建技能")
+        self.assertIs(app.wizard, win)
+        self.assertEqual(app.current_sid, old)
+        self.assertEqual(app.input.get("1.0", "end-1c"), "继续写")
+        self.assertNotIn("skill-creator", app.rt.memory.chosen)
+        win._close()
 
     def test_creator_ui(self):
         app = self.make_app()
@@ -174,23 +230,30 @@ class FeatureTests(unittest.TestCase):
         lib.load()
         app.rt.agent.llm = MockLLM({}, [LLMResponse(TEXT)])
         win = app.open_skills()
-        click(win, "AI 创建")
-        editor = win.pages["skills"]
-        request, body = [w for w in widgets(editor) if isinstance(w, d.tk.Text)]
-        click(editor, "整理周报")
-        self.assertIn("本周进展", request.get("1.0", "end"))
-        request.insert("end", "按两类生成日报")
-        with patch("tkinter.messagebox.askyesno", return_value=True):
-            click(editor, "生成草稿")
-            end = time.monotonic() + 3
-            while "daily-report" not in body.get("1.0", "end") and time.monotonic() < end:
-                app.root.update()
-                time.sleep(.01)
-        self.assertIn("daily-report", body.get("1.0", "end"))
+        old = app.current_sid
+        app.input.insert("1.0", "原来的草稿")
+        app.plan_mode.set(True)
+        click(win, "创建技能")
+        self.assertIsNone(app.wizard)
+        self.assertNotEqual(old, app.current_sid)
+        self.assertEqual(app.drafts[old], "原来的草稿")
+        self.assertFalse(app.plan_mode.get())
+        self.assertEqual(app.rt.memory.chosen, ["skill-creator"])
+        self.assertEqual(d.db.session_skills(app.current_sid), ["skill-creator"])
+        self.assertIn("请帮我创建", app.input.get("1.0", "end"))
+        self.assertTrue(app.input.compare("insert", "==", "end-1c"))
+        self.assertFalse(app.busy)
+        app.input.insert("insert", "整理日报")
+        app.send()
+        self.assertTrue(pump_until(app, lambda: not app.busy))
+        self.assertTrue(app.text.tag_ranges("save_skill"))
         self.assertIsNone(lib.get("daily-report"))
-        click(editor, "保存并启用")
+        ref = "reply_%d" % (len(app._reply_texts)-1)
+        with patch.object(app.text, "tag_names", return_value=(ref, "save_skill")):
+            app._reply_click(SimpleNamespace(x=0, y=0), "save_skill")
+        click(app.wizard.pages["skills"], "保存并启用")
         self.assertIn("按完成", lib.get("daily-report").body)
-        win.destroy()
+        app.wizard._close()
 
     def test_skill_filters_detail_and_draft(self):
         app = self.make_app()
@@ -214,10 +277,8 @@ class FeatureTests(unittest.TestCase):
         body = [w for w in widgets(page) if isinstance(w, d.tk.Text)][-1]
         body.insert("end", "新要求")
         win.select_page("model")
-        click(win.pages["model"], "显示")
-        self.assertFalse(win.key_entry.cget("show"))
+        self.assertFalse(hasattr(win, "key_entry"))
         win.select_page("skills")
-        self.assertEqual(win.key_entry.cget("show"), "*")
         with patch("tkinter.messagebox.askyesno", return_value=False):
             win._close()
             click(page, "← 返回")
@@ -246,9 +307,10 @@ class FeatureTests(unittest.TestCase):
         lib = app.rt.skills
         lib.directory = str(Path(d.__file__).parent / "skills")
         lib.load()
-        llm = MockLLM({}, [LLMResponse(TEXT)])
-        generated = skill_panel.draft(llm, lib.get("skill-creator"), "日报")
-        self.assertIn("SKILL.md", llm.seen_messages[0]["content"])
+        generated = skill_panel.reply_draft(chr(96)*3 + "markdown\n" + TEXT + "\n" + chr(96)*3)
+        self.assertEqual(generated, TEXT)
+        self.assertIsNone(skill_panel.reply_draft("普通回复"))
+        self.assertIsNone(skill_panel.reply_draft("---\n无效草稿"))
         self.assertFalse(lib.get("daily-report"))
         skill_panel.save(lib, generated)
         skill_panel.save(lib, TEXT + "每项附日期", lib.get("daily-report"))
@@ -411,6 +473,63 @@ class FeatureTests(unittest.TestCase):
         self.assertIn("工具结果", str(plan["source"]))
         self.assertNotIn("隐藏思考", str(plan["source"]))
 
+    def test_summary_overlay_markdown_and_progress(self):
+        app = self.make_app()
+        app.rt.memory.summary = "## 标题\n\n- **粗体** 和 " + chr(96) + "code" + chr(96)
+        original = app.text.get("1.0", "end")
+        top = context_panel.show_summary(app, app.root)
+        self.assertIs(top.winfo_toplevel(), app.root)
+        body = next(w for w in widgets(top) if isinstance(w, d.tk.Text))
+        for tag in ("h2", "f_b", "f_code"):
+            self.assertTrue(body.tag_ranges(tag))
+        self.assertNotIn("**", body.get("1.0", "end"))
+        self.assertEqual(str(body.cget("state")), "disabled")
+        self.assertEqual(original, app.text.get("1.0", "end"))
+        click(top, "关闭")
+        context_panel._lock_busy(app, {"source": [1, 2]})
+        self.assertIn("2 条", app.live_label.cget("text"))
+        spinner = app._compact_spinner
+        first = spinner.itemcget(1, "start")
+        self.assertTrue(pump_until(app, lambda: spinner.itemcget(1, "start") != first))
+        context_panel._finish_busy(app)
+        self.assertFalse(spinner.winfo_exists())
+        self.assertFalse(app.live_bar.winfo_manager())
+
+    def test_compaction_snapshots_reopen_and_upgrade(self):
+        app = self.make_app()
+        sid = app.current_sid
+        for i in range(6):
+            d.db.add_message(sid, "user" if i % 2 == 0 else "assistant", "消息%d" % i)
+        rows = d.db.recent_messages(sid, 6)
+        first = rows[1]["id"]
+        conn = d.db._connect()
+        with conn:
+            conn.execute("INSERT INTO summaries VALUES (?,?,?)", (sid, first, "旧版摘要"))
+        conn.close()
+        self.assertTrue(d.db.init_db())
+        self.assertTrue(d.db.init_db())
+        d.db.save_summary(sid, rows[3]["id"], "新版摘要", True, 900, expected=first)
+        d.db.save_compaction_usage(sid, rows[3]["id"], 300)
+        with self.assertRaises(ValueError):
+            d.db.save_summary(sid, rows[4]["id"], "过期结果", expected=first)
+        app._load_session(sid)
+        self.assertEqual(app.rt.memory.summary, "新版摘要")
+        self.assertEqual(len(app.rt.memory.history()), 2)
+        self.assertEqual(len(d.db.recent_messages(sid, 10)), 6)
+        self.assertEqual(list(d.db.page_compactions(sid, rows[:3])), [first])
+        self.assertEqual(list(d.db.page_compactions(sid, rows[3:])), [rows[-1]["id"]])
+        buttons = [w for w in widgets(app.text) if hasattr(w, "invoke") and
+                   "text" in w.keys() and w.cget("text") == "查看摘要"]
+        self.assertEqual(len(buttons), 2)
+        for button, expected in zip(buttons, ("旧版摘要", "新版摘要")):
+            button.invoke()
+            top = app.root.grab_current()
+            body = next(w for w in widgets(top) if isinstance(w, d.tk.Text))
+            self.assertIn(expected, body.get("1.0", "end"))
+            click(top, "关闭")
+        d.db.delete_session(sid)
+        self.assertFalse(d.db.page_compactions(sid, rows))
+
     def test_compact_now_and_restore(self):
         app = self.make_app()
         sid = app.current_sid
@@ -430,6 +549,7 @@ class FeatureTests(unittest.TestCase):
         self.assertGreater(app.context_values[3], 0)
         self.assertIn("历史摘要", app.rt.agent.build_messages("")[0]["content"])
         self.assertEqual(len(d.db.list_messages(sid)), 10)
+        app._load_session(sid)
         # 一键完成，不再弹预览或确认框；卡片和浮层只提供只读摘要查看
         click(app.text, "查看摘要")
         top = app.root.grab_current()
@@ -479,7 +599,11 @@ class FeatureTests(unittest.TestCase):
         app.rt.agent.llm = MockLLM({}, [LLMResponse("<summary>自动交接摘要</summary>"),
                                        LLMResponse("正常回复")])
         app.input.insert("1.0", "请继续刚才的事")
+        app.follow_output = False
+        app.text.yview_moveto(0)
         app.send()
+        self.assertTrue(app.follow_output)
+        self.assertIn("完成后自动发送", app.live_label.cget("text"))
         self.assertEqual(app.input.get("1.0", "end-1c"), "")
         self.assertTrue(pump_until(app, lambda: not app.busy and
                                   any(m["content"] == "正常回复" for m in d.db.list_messages(sid))))

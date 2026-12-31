@@ -42,6 +42,18 @@ class ScratchTests(unittest.TestCase):
             return fn(scratch.current())
         return wrapped(self.agent)
 
+    def test_temp_search_paths(self):
+        def body(cur):
+            Path(cur.directory(), "taste.py").write_text("TASTE", encoding="utf-8")
+            run = self.agent._run_tool
+            self.assertIn("TASTE", run(ToolCall("grep_text", {
+                "path": "%MINIAGENT_TMP%/taste.py", "pattern": "TASTE"})))
+            self.assertIn("taste.py", run(ToolCall("search_files", {
+                "root": "%MINIAGENT_TMP%", "pattern": "*.py"})))
+            for name, key in (("grep_text", "path"), ("search_files", "root"), ("run_command", "cwd")):
+                self.assertIn("临时路径超出", run(ToolCall(name, {key: "%MINIAGENT_TMP%/.."})))
+        self.run_in_turn(body)
+
     def test_clean_files_auto_approved_and_confirm_prompts_kept(self):
         def body(cur):
             folder = Path(cur.directory())

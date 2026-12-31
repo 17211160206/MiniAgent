@@ -19,50 +19,58 @@ def _same(old, new):
     return names == files(old) and all(filecmp.cmp(old / p, new / p, shallow=False) for p in names)
 
 
+def _stage(source, stage, max_files=500, max_mb=32):
+    total = [0, 0]
+
+    def copy(stream, rel):
+        parts = rel.replace("\\", "/").split("/")
+        if any(not p or any(c in p for c in '<>:"|?*') or p.endswith((".", " ")) or
+               Path(p).is_reserved() for p in parts):
+            raise ValueError("不安全的文件路径 " + rel)
+        target = stage.joinpath(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        total[0] += 1
+        if total[0] > max_files:
+            raise ValueError(f"技能包最多 {max_files} 个文件")
+        with target.open("xb") as out:
+            while True:
+                block = stream.read(65536)
+                if not block:
+                    break
+                total[1] += len(block)
+                if total[1] > max_mb * 1024 ** 2:
+                    raise ValueError(f"技能包最多 {max_files} 个文件、{max_mb} MB")
+                out.write(block)
+
+    if source.is_dir():
+        if not (source / "SKILL.md").is_file():
+            raise ValueError("请选择包含 SKILL.md 的目录")
+        for path in source.rglob("*"):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    copy(stream, str(path.relative_to(source)))
+    elif source.suffix.lower() == ".zip":
+        with zipfile.ZipFile(str(source)) as archive:
+            for item in archive.infolist():
+                if item.external_attr >> 28 == 10:
+                    raise ValueError("不支持符号链接")
+                if not item.is_dir():
+                    with archive.open(item) as stream:
+                        copy(stream, item.filename)
+    elif source.suffix.lower() in (".md", ".markdown"):
+        with source.open("rb") as stream:
+            copy(stream, source.name)
+    else:
+        raise ValueError("请选择 Markdown 或 ZIP 文件")
+
+
 def install(skills, source, confirm_update=None):
     root = skills.user_dir
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=str(root.parent)) as tmp:
         stage = Path(tmp) / 'payload'
         stage.mkdir()
-        total = [0, 0]
-
-        def copy(stream, rel):
-            parts = rel.replace("\\", "/").split("/")
-            if any(not p or ":" in p or p.endswith((".", " ")) or
-                   Path(p).is_reserved() for p in parts):
-                raise ValueError("不安全的文件路径 " + rel)
-            target = stage.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            total[0] += 1
-            with target.open("xb") as out:
-                while True:
-                    block = stream.read(65536)
-                    if not block:
-                        break
-                    total[1] += len(block)
-                    if total[0] > 500 or total[1] > 32 * 1024 ** 2:
-                        raise ValueError("技能包最多 500 个文件、32 MB")
-                    out.write(block)
-
-        if source.is_dir():
-            if not (source / "SKILL.md").is_file():
-                raise ValueError("请选择包含 SKILL.md 的目录")
-            for path in source.rglob("*"):
-                if path.is_file():
-                    with path.open("rb") as stream:
-                        copy(stream, str(path.relative_to(source)))
-        elif source.suffix.lower() == ".zip":
-            with zipfile.ZipFile(str(source)) as archive:
-                for item in archive.infolist():
-                    if not item.is_dir():
-                        with archive.open(item) as stream:
-                            copy(stream, item.filename)
-        elif source.suffix.lower() in (".md", ".markdown"):
-            with source.open("rb") as stream:
-                copy(stream, source.name)
-        else:
-            raise ValueError("请选择 Markdown 或 ZIP 文件")
+        _stage(source, stage)
         entries = list(stage.rglob("SKILL.md"))
         if not entries and source.suffix.lower() in (".md", ".markdown") and source.is_file():
             entries = [stage / source.name]

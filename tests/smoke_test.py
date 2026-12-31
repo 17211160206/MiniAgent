@@ -85,15 +85,20 @@ def main():
     skill = parse_skill(u"---\nname: 测试技能\ndescription: 用于测试\n---\n步骤一：做A\n步骤二：做B\n")
     check("技能 frontmatter 解析", skill.name == u"测试技能" and u"步骤一" in skill.body, skill.name)
 
-    # 7. 插件加载（用仓库自带示例插件）
+    # 7. 插件加载：示例插件默认按需禁用，手动启用后验证 @tool 与 setup 两种注册方式
     plugins_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugins")
     pm = PluginManager(plugins_dir, Registry(), rt.ctx)
-    pm.registry = Registry()  # 用独立工具表，验证 @tool 与 setup 两种注册方式
+    pm.registry = Registry()
     pm.ctx.registry = pm.registry
+    default_loaded = pm.load_all()
+    default_ok = [p for p in default_loaded if p.ok]
+    check("示例插件默认不自动加载", not default_ok and
+          any(p.name == "example_tools" for p in pm.available))
+    pm.enable("example_tools")
     loaded = pm.load_all()
     ok = [p for p in loaded if p.ok]
     tools = set(ok[0].tools) if ok else set()
-    check("示例插件加载（@tool + setup）", len(ok) >= 1 and {"calc", "system_info", "dir_stats"} <= tools,
+    check("示例插件启用后加载（@tool + setup）", len(ok) >= 1 and {"calc", "system_info", "dir_stats"} <= tools,
           sorted(tools))
 
     # 8. Agent 循环（原生 function calling）
@@ -112,7 +117,7 @@ def main():
     check("Agent 多步工具循环", u"已确认" in answer and os.path.isfile(os.path.join(ws, "agent.txt")), answer[:60])
 
     # 9. 文本降级协议
-    calls = Agent._parse_text_calls(u"好的\n```json\n{\"tool\": \"get_time\", \"arguments\": {}}\n```")
+    calls = Agent._parse_text_calls(u"```miniagent-tool\n{\"tool\": \"get_time\", \"arguments\": {}}\n```")
     check("文本 JSON 工具块解析", len(calls) == 1 and calls[0].name == "get_time")
 
     # 10. MCP 客户端（连一个本地假服务器）

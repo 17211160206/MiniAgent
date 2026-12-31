@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-from .util import LOG, api_request, truncate
+from .util import LOG, api_endpoint, api_request, deep_merge, normalize_base_url, truncate
 from .usage import RequestMeter
 
 
@@ -36,13 +36,14 @@ class ToolCall(object):
 class LLMResponse(object):
     def __init__(self, content: str = "", tool_calls: Optional[List[ToolCall]] = None,
                  raw: Any = None, finish_reason: str = "", reasoning_content: Optional[str] = None,
-                 title: Optional[str] = None):
+                 title: Optional[str] = None, thinking_blocks: Optional[List[Dict[str, Any]]] = None):
         self.content = content or ""
         self.tool_calls = tool_calls or []
         self.raw = raw
         self.reasoning_content = reasoning_content
         self.finish_reason = finish_reason
         self.title = title
+        self.thinking_blocks = thinking_blocks or []
 
     @property
     def has_tool_calls(self) -> bool:
@@ -69,6 +70,27 @@ class BaseLLM(object):
         self.cfg = cfg
         self.model = cfg.get("model")
         self.timeout = int(cfg.get("timeout", 120))
+        ch = cfg.get("custom_headers")
+        self.custom_headers = ch if isinstance(ch, dict) else {}
+
+    def _with_extra_body(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        extra = self.cfg.get("extra_body")
+        if isinstance(extra, dict) and extra:
+            return deep_merge(payload, extra)
+        return payload
+
+    def _reasoning_field(self) -> str:
+        return str(self.cfg.get("reasoning_key", "") or "").strip() or "reasoning_content"
+
+    def _pick_reasoning(self, msg: Any) -> Optional[str]:
+        if not isinstance(msg, dict):
+            return None
+        rk = self._reasoning_field()
+        val = msg.get(rk)
+        if isinstance(val, str):
+            return val
+        fallback = msg.get("reasoning_content")
+        return fallback if isinstance(fallback, str) else None
 
     # 子类实现
     def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None,
@@ -172,20 +194,20 @@ class OpenAICompatLLM(BaseLLM):
 
     def __init__(self, cfg):
         BaseLLM.__init__(self, cfg)
-        base = str(cfg.get("api_base", "")).rstrip("/")
-        # 允许只填域名，自动补 /v1
-        if base and not base.endswith("/v1") and "/v1" not in base:
-            base = base + "/v1"
-        self.base = base
+        base = str(cfg.get("api_base", "") or "").strip()
+        self.base = normalize_base_url(base) if base else ""
         # 全局 OpenAI 密钥只用于官方地址，不能自动交给自定义供应商。
         self.api_key = cfg.get("api_key") or ""
-        if not self.api_key and base == "https://api.openai.com/v1":
+        if not self.api_key and self.base == "https://api.openai.com/v1":
             self.api_key = os.environ.get("OPENAI_API_KEY", "")
 
     def _headers(self) -> Dict[str, str]:
         h = {"Content-Type": "application/json"}
         if self.api_key:
             h["Authorization"] = "Bearer " + self.api_key
+        for k, v in self.custom_headers.items():
+            if k and v is not None:
+                h[str(k)] = str(v)
         return h
 
     def chat(self, messages, tools=None, stream=False, on_delta=None, on_reasoning=None,
@@ -194,7 +216,9 @@ class OpenAICompatLLM(BaseLLM):
             raise LLMError("未配置 api_base")
         payload: Dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            # 剥离 Anthropic 内部思考签名块键，避免透传给 OpenAI 兼容网关触发未知字段报错。
+            "messages": [{k: v for k, v in m.items() if k != "anthropic_thinking"}
+                         if isinstance(m, dict) else m for m in messages],
             "temperature": float(self.cfg.get("temperature", 0.3)),
             "stream": bool(stream),
         }
@@ -213,8 +237,27 @@ class OpenAICompatLLM(BaseLLM):
             host = (urllib.parse.urlsplit(self.base).hostname or "").lower()
         except Exception:
             host = ""
-        if host == "api.openai.com":
-            # OpenAI 官方只认 low / medium / high；内网网关和 DeepSeek 兼容服务保持原样透传。
+        thinking = self.cfg.get("thinking")
+        if isinstance(thinking, dict):
+            # 模型显式声明了思考能力：空档位回退模型默认档，只发支持的档位。
+            allowed = list(thinking.get("efforts") or [])
+            if thinking.get("supported"):
+                eff = effort
+                if (eff == "none" and thinking.get("always")) or not eff:
+                    eff = str(thinking.get("default_effort") or "") or (allowed[0] if allowed else "")
+                # 百炼的开关型千问使用布尔字段，其他兼容网关不发送私有参数。
+                if (not allowed and not thinking.get("always") and str(self.model).lower().startswith("qwen")
+                        and host in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
+                                     "dashscope-us.aliyuncs.com", "token-plan.cn-beijing.maas.aliyuncs.com")):
+                    payload["enable_thinking"] = eff != "none"
+                elif eff in allowed:
+                    if host != "api.openai.com" or eff in ("minimal", "low", "medium", "high"):
+                        payload["reasoning_effort"] = eff
+                elif eff == "none" and not thinking.get("always"):
+                    if host != "api.openai.com" or "none" in allowed:
+                        payload["reasoning_effort"] = "none"
+        elif host == "api.openai.com":
+            # OpenAI 官方只认 low / medium / high；未声明思考能力的旧模型沿用旧白名单。
             if effort in ("low", "medium", "high"):
                 payload["reasoning_effort"] = effort
         elif effort in ("none", "low", "high", "max"):
@@ -225,10 +268,12 @@ class OpenAICompatLLM(BaseLLM):
         # 自动会话标题（DeepSeek 扩展字段，其他服务不认这个参数）
         if title and self._direct_host(self.base):
             payload["title"] = {"enabled": True}
-        url = self.base + "/chat/completions"
+        url = api_endpoint(self.base, "/chat/completions")
+        if stream and (self._direct_host(self.base) or self.cfg.get("stream_include_usage", False)):
+            payload["stream_options"] = {"include_usage": True}
+        # extra_body 最后合并，保证「附加参数覆盖同名通用参数」对 stream_options 等也成立。
+        payload = self._with_extra_body(payload)
         if stream:
-            if self._direct_host(self.base) or self.cfg.get("stream_include_usage", False):
-                payload["stream_options"] = {"include_usage": True}
             return self._stream(url, payload, on_delta, on_reasoning)
         meter = RequestMeter()
         resp = self._post_json(url, payload, self._headers())
@@ -277,7 +322,7 @@ class OpenAICompatLLM(BaseLLM):
                 title_piece = delta.get("title")
                 if isinstance(title_piece, str) and title_piece:
                     title_parts.append(title_piece)
-                thought_piece = delta.get("reasoning_content")
+                thought_piece = self._pick_reasoning(delta)
                 if isinstance(thought_piece, str):
                     reasoning.append(thought_piece)
                     if thought_piece and on_reasoning:
@@ -327,14 +372,13 @@ class OpenAICompatLLM(BaseLLM):
                            reasoning_content="".join(reasoning) if reasoning else None,
                            title=("".join(title_parts) or None))
 
-    @staticmethod
-    def _parse(body: Dict[str, Any]) -> LLMResponse:
+    def _parse(self, body: Dict[str, Any]) -> LLMResponse:
         choices = body.get("choices") or []
         if not choices:
             raise LLMError("响应中没有 choices: %s" % truncate(body, 300))
         msg = choices[0].get("message") or {}
         if choices[0].get("finish_reason") == "length":
-            raise OutputLimit(msg.get("content"), msg.get("reasoning_content"), bool(msg.get("tool_calls")))
+            raise OutputLimit(msg.get("content"), self._pick_reasoning(msg), bool(msg.get("tool_calls")))
         if choices[0].get("finish_reason") == "content_filter":
             raise LLMError("模型服务触发内容过滤，已停止生成")
         calls = []
@@ -351,16 +395,60 @@ class OpenAICompatLLM(BaseLLM):
             if isinstance(raw_args, str):
                 calls[-1].raw_arguments = raw_args
         return LLMResponse(msg.get("content") or "", calls, raw=body,
-                           reasoning_content=msg.get("reasoning_content"),
+                           reasoning_content=self._pick_reasoning(msg),
                            finish_reason=choices[0].get("finish_reason", ""),
                            title=msg.get("title") or None)
 
+    def fetch_models_raw(self) -> List[Dict[str, Any]]:
+        """拉取模型列表并保留供应商返回的完整字段（用于提取上下文、思考、模态等元数据）。"""
+        items: List[Dict[str, Any]] = []
+        seen_ids = set()
+        seen_cursors = set()
+        after = ""
+        for _ in range(6):
+            endpoint = "/models" + ("?after=" + urllib.parse.quote(after, safe="") if after else "")
+            url = api_endpoint(self.base, endpoint)
+            req = api_request(url, headers=self._headers())
+            try:
+                with self._open(req, url, ssl.create_default_context()) as resp:
+                    body = json.loads(resp.read().decode("utf-8", "replace"))
+            except Exception:
+                if items:
+                    LOG.warning("模型列表后续分页拉取失败，保留已获取的 %d 个模型", len(items))
+                    break
+                raise
+            if isinstance(body, list):
+                batch = [m for m in body if isinstance(m, dict)]
+                for m in batch:
+                    key = str(m.get("id") or id(m))
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        items.append(m)
+                break
+            if not isinstance(body, dict):
+                if items:
+                    break
+                raise LLMError("模型列表返回格式异常（期望 JSON 对象或数组）")
+            raw_data = body.get("data")
+            batch = [m for m in (raw_data if isinstance(raw_data, list) else []) if isinstance(m, dict)]
+            for m in batch:
+                key = str(m.get("id") or id(m))
+                if key not in seen_ids:
+                    seen_ids.add(key)
+                    items.append(m)
+            if body.get("has_more") and body.get("last_id"):
+                nxt = str(body["last_id"])
+                if nxt == after or nxt in seen_cursors:
+                    break
+                seen_cursors.add(nxt)
+                after = nxt
+                continue
+            break
+        return items
+
     def list_models(self) -> List[str]:
         try:
-            req = api_request(self.base + "/models", headers=self._headers())
-            with urllib.request.urlopen(req, timeout=min(self.timeout, 20)) as resp:
-                body = json.loads(resp.read().decode("utf-8", "replace"))
-            return [m.get("id", "") for m in body.get("data", [])]
+            return [str(m.get("id")) for m in self.fetch_models_raw() if m.get("id")]
         except Exception as exc:
             LOG.warning("拉取模型列表失败: %s", exc)
             return []
@@ -373,19 +461,20 @@ class AnthropicLLM(BaseLLM):
 
     def __init__(self, cfg):
         BaseLLM.__init__(self, cfg)
-        base = str(cfg.get("api_base", "") or "https://api.anthropic.com").rstrip("/")
-        # 允许只填域名，自动补 /v1（与 OpenAICompatLLM 一致）
-        if base and not base.endswith("/v1") and "/v1" not in base:
-            base = base + "/v1"
-        self.base = base
+        raw_base = str(cfg.get("api_base", "") or "https://api.anthropic.com").strip()
+        self.base = normalize_base_url(raw_base, "https://api.anthropic.com", anthropic=True)
         self.api_key = cfg.get("api_key") or ""
 
     def _headers(self) -> Dict[str, str]:
-        return {
+        h = {
             "Content-Type": "application/json",
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
         }
+        for k, v in self.custom_headers.items():
+            if k and v is not None:
+                h[str(k)] = str(v)
+        return h
 
     @staticmethod
     def _image_block(url: str) -> Dict[str, Any]:
@@ -470,6 +559,13 @@ class AnthropicLLM(BaseLLM):
                 continue
             blocks = cls._content_blocks(content)
             if role == "assistant":
+                tb = m.get("anthropic_thinking")
+                if isinstance(tb, list):
+                    # 开启思考时须把带签名的 thinking 块原样放在 text/tool_use 之前回传。
+                    pre = [dict(b) for b in tb if isinstance(b, dict)
+                           and ((b.get("type") == "thinking" and b.get("signature"))
+                                or (b.get("type") == "redacted_thinking" and b.get("data")))]
+                    blocks = pre + blocks
                 for tc in m.get("tool_calls") or []:
                     if not isinstance(tc, dict):
                         continue
@@ -505,6 +601,20 @@ class AnthropicLLM(BaseLLM):
             out.insert(0, {"role": "user",
                            "content": [{"type": "text", "text": "（继续）"}]})
         return "\n".join(system_parts), out
+
+    @staticmethod
+    def _has_unbacked_tool_turn(anth_messages: List[Dict[str, Any]]) -> bool:
+        """最后一条带工具调用的历史 assistant 若缺思考块开头，严格 Anthropic 接口会拒绝。"""
+        target = None
+        for idx, m in enumerate(anth_messages):
+            if m.get("role") == "assistant" and isinstance(m.get("content"), list):
+                if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in m["content"]):
+                    target = idx
+        if target is None or target >= len(anth_messages) - 1:
+            return False
+        content = anth_messages[target].get("content") or []
+        first_type = content[0].get("type") if content and isinstance(content[0], dict) else None
+        return first_type not in ("thinking", "redacted_thinking")
 
     @staticmethod
     def _convert_tool(t: Dict[str, Any]) -> Dict[str, Any]:
@@ -545,7 +655,49 @@ class AnthropicLLM(BaseLLM):
             payload["system"] = system_text
         if tools:
             payload["tools"] = [self._convert_tool(t) for t in tools]
-        url = self.base + "/messages"
+        thinking = self.cfg.get("thinking")
+        base_temp = payload["temperature"]
+        if isinstance(thinking, dict) and thinking.get("supported"):
+            effort = str(self.cfg.get("reasoning_effort", "") or "").strip().lower()
+            if effort == "off":
+                effort = "none"
+            allowed = list(thinking.get("efforts") or [])
+            if effort == "none" and thinking.get("always"):
+                # 强制思考模型收到关闭请求时回退到默认档或首档，而不是不发参数导致服务端默认关闭。
+                effort = str(thinking.get("default_effort") or "") or (allowed[0] if allowed else "medium")
+            if not effort:
+                effort = str(thinking.get("default_effort") or "") or (allowed[0] if allowed else "medium")
+            if allowed and effort != "none" and effort not in allowed:
+                effort = str(thinking.get("default_effort") or "") or allowed[0]
+            max_tok = int(payload.get("max_tokens") or 4096)
+            if effort != "none":
+                ratio_map = {"minimal": 0.08, "low": 0.15, "medium": 0.3,
+                             "high": 0.5, "xhigh": 0.75, "max": 0.85}
+                ratio = ratio_map.get(effort, 0.3)
+                budget = min(max_tok - 1, int(max_tok * ratio))
+                # 目录给出范围时先约束预算；范围与本次输出上限冲突就不开思考。
+                bounds = thinking.get("budget")
+                if isinstance(bounds, dict):
+                    lower = max(1024, int(bounds.get("min") or 0))
+                    upper = min(max_tok - 1, int(bounds.get("max") or max_tok - 1))
+                    budget = min(upper, max(lower, budget)) if lower <= upper else 0
+                # budget_tokens 官方下限为 1024 且必须小于 max_tokens；剩余额度不足时不抬高 max_tokens，改为本次不开思考。
+                if budget >= 1024 and max_tok > budget:
+                    payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                    payload["temperature"] = 1.0
+            elif not thinking.get("always"):
+                payload["thinking"] = {"type": "disabled"}
+        payload = self._with_extra_body(payload)
+        if isinstance(payload.get("thinking"), dict) and payload["thinking"].get("type") == "enabled":
+            # 开启思考时采样参数必须是固定合法组合（防止 extra_body 引入 temperature/top_p 冲突触发 400）。
+            payload["temperature"] = 1.0
+            payload.pop("top_p", None)
+            payload.pop("top_k", None)
+            if tools and self._has_unbacked_tool_turn(anth_messages):
+                # 旧历史里缺带签名的思考块时，本次降级关闭思考，保证工具多轮不被服务端 400 拒绝。
+                payload.pop("thinking", None)
+                payload["temperature"] = base_temp
+        url = api_endpoint(self.base, "/messages")
         if stream:
             return self._stream(url, payload, on_delta, on_reasoning)
         meter = RequestMeter()
@@ -565,6 +717,7 @@ class AnthropicLLM(BaseLLM):
         resp = self._post_json(url, payload, self._headers(), stream=True)
         content_parts: List[str] = []
         reasoning: List[str] = []
+        tblocks: Dict[int, Dict[str, Any]] = {}
         calls: Dict[int, Dict[str, Any]] = {}
         usage: Dict[str, Any] = {}
         done = False
@@ -614,11 +767,15 @@ class AnthropicLLM(BaseLLM):
                             if on_delta:
                                 on_delta(piece)
                     elif btype == "thinking":
+                        tblocks[idx] = {"type": "thinking", "thinking": str(block.get("thinking") or ""),
+                                        "signature": str(block.get("signature") or "")}
                         piece = block.get("thinking")
                         if isinstance(piece, str) and piece:
                             reasoning.append(piece)
                             if on_reasoning:
                                 on_reasoning(piece)
+                    elif btype == "redacted_thinking":
+                        tblocks[idx] = {"type": "redacted_thinking", "data": str(block.get("data") or "")}
                 elif etype == "content_block_delta":
                     idx = chunk.get("index", 0)
                     delta = chunk.get("delta") or {}
@@ -638,10 +795,17 @@ class AnthropicLLM(BaseLLM):
                             meter.delta({"tool_calls": True})
                     elif dtype == "thinking_delta":
                         piece = delta.get("thinking") or ""
+                        slot_t = tblocks.setdefault(idx, {"type": "thinking", "thinking": "", "signature": ""})
                         if piece:
+                            slot_t["thinking"] = str(slot_t.get("thinking") or "") + piece
                             reasoning.append(piece)
                             if on_reasoning:
                                 on_reasoning(piece)
+                    elif dtype == "signature_delta":
+                        sig = str(delta.get("signature") or "")
+                        if sig:
+                            slot_t = tblocks.setdefault(idx, {"type": "thinking", "thinking": "", "signature": ""})
+                            slot_t["signature"] = str(slot_t.get("signature") or "") + sig
                 elif etype == "message_delta":
                     delta = chunk.get("delta") or {}
                     if delta.get("stop_reason"):
@@ -683,7 +847,8 @@ class AnthropicLLM(BaseLLM):
             tool_calls.append(call)
         return LLMResponse("".join(content_parts), tool_calls,
                            finish_reason=stop_reason or "",
-                           reasoning_content="".join(reasoning) if reasoning else None)
+                           reasoning_content="".join(reasoning) if reasoning else None,
+                           thinking_blocks=[tblocks[k] for k in sorted(tblocks.keys())])
 
     @staticmethod
     def _parse(body: Dict[str, Any]) -> LLMResponse:
@@ -697,9 +862,13 @@ class AnthropicLLM(BaseLLM):
         stop_reason = str(body.get("stop_reason") or "")
         if stop_reason == "max_tokens":
             blocks = [b for b in body.get("content") or [] if isinstance(b, dict)]
+            think_txt = "".join(str(b.get("thinking") or "") for b in blocks if b.get("type") == "thinking")
             raise OutputLimit("".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text"),
+                              think_txt or None,
                               has_tools=any(b.get("type") == "tool_use" for b in blocks))
         texts: List[str] = []
+        reasoning_blocks: List[str] = []
+        tblocks: List[Dict[str, Any]] = []
         calls: List[ToolCall] = []
         for block in body.get("content") or []:
             if not isinstance(block, dict):
@@ -707,6 +876,14 @@ class AnthropicLLM(BaseLLM):
             btype = block.get("type")
             if btype == "text":
                 texts.append(str(block.get("text") or ""))
+            elif btype == "thinking":
+                tblocks.append({"type": "thinking", "thinking": str(block.get("thinking") or ""),
+                                "signature": str(block.get("signature") or "")})
+                piece = block.get("thinking")
+                if isinstance(piece, str) and piece:
+                    reasoning_blocks.append(piece)
+            elif btype == "redacted_thinking":
+                tblocks.append({"type": "redacted_thinking", "data": str(block.get("data") or "")})
             elif btype == "tool_use":
                 raw = block.get("input")
                 if isinstance(raw, dict):
@@ -732,14 +909,53 @@ class AnthropicLLM(BaseLLM):
                 call.raw_arguments = raw_str
                 calls.append(call)
         return LLMResponse("".join(texts), calls, raw=body,
-                           finish_reason=stop_reason)
+                           finish_reason=stop_reason,
+                           reasoning_content="".join(reasoning_blocks) if reasoning_blocks else None,
+                           thinking_blocks=tblocks)
+
+    def fetch_models_raw(self) -> List[Dict[str, Any]]:
+        """拉取 Anthropic 模型列表（含 max_input_tokens、max_tokens、capabilities 等完整字段）。"""
+        items: List[Dict[str, Any]] = []
+        seen_ids = set()
+        seen_cursors = set()
+        after = ""
+        for _ in range(6):
+            url = api_endpoint(self.base, "/models?limit=1000")
+            if after:
+                url += "&after_id=" + urllib.parse.quote(after)
+            req = api_request(url, headers=self._headers())
+            try:
+                with self._open(req, url, ssl.create_default_context()) as resp:
+                    body = json.loads(resp.read().decode("utf-8", "replace"))
+            except Exception:
+                if items:
+                    LOG.warning("Anthropic 模型列表分页拉取失败，保留已获取的 %d 个模型", len(items))
+                    break
+                raise
+            if not isinstance(body, dict):
+                if items:
+                    break
+                raise LLMError("模型列表返回格式异常（期望 JSON 对象）")
+            raw_data = body.get("data")
+            batch = [m for m in (raw_data if isinstance(raw_data, list) else []) if isinstance(m, dict)]
+            for m in batch:
+                key = str(m.get("id") or id(m))
+                if key not in seen_ids:
+                    seen_ids.add(key)
+                    items.append(m)
+            if body.get("has_more") and body.get("last_id"):
+                nxt = str(body["last_id"])
+                if nxt == after or nxt in seen_cursors:
+                    break
+                seen_cursors.add(nxt)
+                after = nxt
+                continue
+            break
+        return items
 
     def list_models(self) -> List[str]:
         try:
-            req = api_request(self.base + "/models", headers=self._headers())
-            with urllib.request.urlopen(req, timeout=min(self.timeout, 20)) as resp:
-                body = json.loads(resp.read().decode("utf-8", "replace"))
-            return [m.get("id", "") for m in body.get("data", []) if isinstance(m, dict)]
+            return [str(m.get("id")) for m in self.fetch_models_raw() if m.get("id")]
         except Exception as exc:
             LOG.warning("Anthropic 拉取模型列表失败: %s", exc)
             return []

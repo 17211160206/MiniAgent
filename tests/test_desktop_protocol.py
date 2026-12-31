@@ -15,6 +15,26 @@ def event(delta, finish=None):
     return "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}) + "\n\n"
 
 
+class TextProtocolTest(unittest.TestCase):
+    def test_examples_are_text(self):
+        block = '```json\n{"tool":"get_time","arguments":{}}\n```'
+        action = block.replace("json", "miniagent-tool")
+        for text in (block, "示例" + block, "示例" + action, action + action):
+            self.assertEqual(Agent._parse_text_calls(text), [])
+        self.assertEqual([c.name for c in Agent._parse_text_calls(action)], ["get_time"])
+
+    def test_legacy_history(self):
+        from desktop import _history_answer
+        block = '```json\n{"tool":"get_time","arguments":{}}\n```'
+        body = "正文" * 4100 + block
+        msg = {"role": "assistant", "content": body, "tool_calls": [
+            {"id": "call_123", "function": {"name": "get_time"}}]}
+        row = {"content": "补充", "protocol": [msg]}
+        self.assertEqual(_history_answer(row), body + "\n\n补充")
+        msg["content"] = block
+        self.assertEqual(_history_answer(row), "补充")
+
+
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         requests, responses = [], []
@@ -244,6 +264,24 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("轮数上限", self.agent.chat("限制"))
         self.assertEqual(len(self.requests), 7)
 
+    def test_task_limits_file(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from miniagent.config import Config
+        from miniagent.task_limits import Guard
+        with TemporaryDirectory() as home:
+            cfg = Config({"task_limits": {"rounds": 12}}, path=str(Path(home) / "config.json"))
+            path = Path(home) / "task_limits.json"
+            self.assertEqual(Guard(cfg).options["rounds"], 12)
+            path.write_text('{"rounds": 3}', encoding="utf8")
+            self.assertEqual(Guard(cfg).options["rounds"], 3)
+            path.write_text('{"input": 2}', encoding="utf8")
+            self.assertEqual(Guard(cfg).options["rounds"], 12)
+            for bad in ('{"budget": 1}', '[]', '{"rounds": 1.2}', '{"round": 3}', '{'):
+                path.write_text(bad, encoding="utf8")
+                with self.assertRaisesRegex(ValueError, "task_limits.json"):
+                    Guard(cfg)
+
     def test_auto_output_limits(self):
         from miniagent.config import Config
         import tempfile
@@ -381,7 +419,7 @@ class ProtocolTest(unittest.TestCase):
         with patch("miniagent.llm.BaseLLM._open") as connect:
             config = {"api_base": "https://api.deepseek.com", "api_key": "offline"}
             self.assertTrue(test_connection(config)["ok"])
-            self.assertEqual(connect.call_args[0][1], "https://api.deepseek.com/models")
+            self.assertEqual(connect.call_args[0][1], "https://api.deepseek.com/v1/models")
 
     def test_upload_has_expiration(self):
         import tempfile

@@ -201,6 +201,27 @@ class RenderTests(unittest.TestCase):
         app._clear_view()
         self.assertFalse(app._link_targets)
 
+    def test_stream_continues_after_complex_blocks_while_reading(self):
+        app = self.make_app()
+        app._clear_view()
+        app.busy = True
+        app.follow_output = False
+        source = "## First\r\n\r\n|a|b|\n|---|---|\n|1|2|\n\n---\n~~~py\n\n## literal\n~~~\n## Last\n**bold**\nend"
+        for char in source:
+            app._render("delta", char)
+        self.assertEqual(len(app.text.tag_ranges("h2")), 4)
+        self.assertTrue(app.text.tag_ranges("f_b"))
+        self.assertFalse(app.follow_output)
+        before = app.text.get("1.0", "end")
+        app._close_answer(source)
+        self.assertEqual(app._reply_texts[-1], source)
+        self.assertIn("end", before)
+        rendered = app.text.get("1.0", "end")
+        app._clear_view()
+        app._insert_agent_label()
+        app._rich_answer(source)
+        self.assertEqual(rendered, app.text.get("1.0", "end"))
+
     def test_stream_blocks_match_history(self):
         app = self.make_app()
         app._clear_view()
@@ -218,6 +239,19 @@ class RenderTests(unittest.TestCase):
         app._insert_agent_label()
         app._rich_answer(full)
         self.assertEqual(rendered, app.text.get("1.0", "end"))
+
+    def test_long_answer_layout(self):
+        app = self.make_app()
+        app._clear_view()
+        app._rich_answer("结论\n\n|问题|处理结果|\n|---|---|\n" +
+                         "|路径|文件不存在时提示检查上级目录，再决定是否创建文件。|\n" * 8)
+        frame = next(w for w in app.text.winfo_children() if getattr(w, "report_table", False))
+        grid = next(w for w in frame.winfo_children() if isinstance(w, d.ttk.Treeview))
+        self.assertEqual(int(grid["height"]), 8)
+        self.assertFalse(grid.column("col0", "stretch"))
+        self.assertTrue(grid.column("col1", "stretch"))
+        self.assertEqual(app._reply_margin(480), 28)
+        self.assertGreater(app._reply_margin(100 * app._bubble_font.measure("中")), 28)
 
     def test_table_expands_full_row(self):
         app = self.make_app()

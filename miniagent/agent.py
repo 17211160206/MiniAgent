@@ -16,15 +16,15 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .llm import BaseLLM, LLMError, LLMResponse, OpenAICompatLLM, OutputLimit, ToolCall
-from . import scratch
+from . import agents_md, scratch
 from .tools import Registry, Tool
 from .util import LOG, truncate
 
-_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.S)
+_JSON_BLOCK_RE = re.compile(r"```miniagent-tool\s+(.+?)\s*```", re.S)
 
 FALLBACK_INSTRUCTION = """\
-你可以调用工具。需要调用时，只输出一个 JSON 代码块，不要输出其他内容：
-```json
+优先使用原生工具调用。仅在无法原生调用时，单独输出如下专用代码块，不能附带其他内容。展示示例请使用普通 json 代码块。
+```miniagent-tool
 {"tool": "工具名", "arguments": {"参数名": "参数值"}}
 ```
 拿到工具结果后再继续。不需要工具时，直接正常回答。"""
@@ -93,15 +93,29 @@ class Agent(object):
                 LOG.debug("事件回调异常: %s", exc)
 
     # ── 提示词 ──
+    def _agents_home(self) -> str:
+        home = str(getattr(self.memory, "home", "") or "").strip()
+        if home:
+            return home
+        from .config import home_dir
+        return home_dir()
+
+    def _agents_workspace(self) -> str:
+        return str(self.cfg.get("workspace", ".") or ".")
+
+    def _agents_rules_body(self) -> str:
+        return agents_md.render_agents_block(self._agents_home(), self._agents_workspace())
+
     def system_prompt(self) -> str:
         # 插件化路径：人格段由内核登记，各插件可贡献自己的段并按 order 合成。
-        # 无内核时退回原来的拼接逻辑，逐字一致。
+        # 无内核时退回原来的拼接逻辑；AGENTS.md 规则块用固定标记包裹，便于热更新单独替换。
+        rules_block = agents_md.wrap_block(self._agents_rules_body())
         if self.kernel is not None:
             base = self.kernel.compose_prompt("")
             env_block = ("\n# 运行环境\n- 系统: %s %s\n- 工作目录: %s\n- Agent: MiniAgent 0.1"
                          % (platform.system(), platform.release(),
                             os.path.abspath(self.cfg.get("workspace", "."))))
-            parts = [base, env_block, scratch.RULE]
+            parts = [base, rules_block, env_block, scratch.RULE]
             if self.skills:
                 catalog = self.skills.catalog()
                 if catalog:
@@ -110,7 +124,7 @@ class Agent(object):
                 parts.append("\n" + "\n".join(self.extra_system))
             return "\n".join(p for p in parts if p).strip()
 
-        parts = [str(self.cfg.get("system_prompt", "")).strip(), scratch.RULE]
+        parts = [str(self.cfg.get("system_prompt", "")).strip(), rules_block, scratch.RULE]
         parts.append("\n# 运行环境\n- 系统: %s %s\n- 工作目录: %s\n- Agent: MiniAgent 0.1"
                      % (platform.system(), platform.release(), os.path.abspath(self.cfg.get("workspace", "."))))
         if self.skills:
@@ -230,6 +244,11 @@ class Agent(object):
         if user_input:
             self.memory.add("user", user_input)
         messages = self.build_messages("", replay_images=not images)
+        # 从实际生成的 system 文本里取规则块作基线，避免连续两次读文件的时间差导致漏掉热更新。
+        c0 = str(messages[0]["content"])
+        bpos, epos = c0.find(agents_md.RULES_BEGIN), c0.find(agents_md.RULES_END)
+        last_agents_body = (c0[bpos + len(agents_md.RULES_BEGIN):epos].strip()
+                            if 0 <= bpos < epos else self._agents_rules_body())
         turn_start = len(messages)
         if images and messages and messages[-1].get("role") == "user":
             # 本轮直接用上传数据，桌面历史从会话副本重新读取。
@@ -305,6 +324,12 @@ class Agent(object):
                     self.emit("thought_delta", text)
 
             try:
+                # AGENTS.md 热更新：任务执行中途修改保存规则文件，下一步模型请求立即读到新规则。
+                current_agents = self._agents_rules_body()
+                if current_agents != last_agents_body:
+                    messages[0]["content"] = agents_md.replace_block(
+                        str(messages[0]["content"]), current_agents)
+                    last_agents_body = current_agents
                 on_delta = push_delta if stream else None
                 request = messages + recovery if recovery else messages
                 call_kwargs: Dict[str, Any] = {"tools": None if partial else tools,
@@ -339,7 +364,7 @@ class Agent(object):
                     return final
                 guard.check_cost()
                 # 半截工具参数必须整批丢弃。降级协议的 JSON 也不能拼接执行。
-                rebuild = exc.has_tools or bool(re.search(r'```(?:json)?\s*[\[{].*?"(?:tool|tool_name|arguments)"', exc.text, re.S))
+                rebuild = exc.has_tools or exc.text.lstrip().startswith("```miniagent-tool")
                 # 只把新增正文算作进展。重复段落、空白、纯思考和半截工具参数都不算。
                 merged = partial if rebuild else _join_output(partial, exc.text)
                 added = re.sub(r"[\W_]+", "", merged[len(partial):]).casefold()
@@ -577,6 +602,9 @@ class Agent(object):
         # 工具调用与结果一起保存，不混进界面正文。
         if resp.reasoning_content is not None:
             msg["reasoning_content"] = resp.reasoning_content
+        tb = getattr(resp, "thinking_blocks", None)
+        if tb:
+            msg["anthropic_thinking"] = tb
         msg["tool_calls"] = [{
             "id": c.id,
             "type": "function",
@@ -590,15 +618,18 @@ class Agent(object):
             out = "错误：不存在工具 '%s'。可用: %s" % (call.name, ", ".join(self.registry.names()))
             self.emit("tool_result", {"name": call.name, "output": out})
             return out
-        if tool.source == "builtin" and call.name in ("read_file", "write_file", "list_dir", "create_document"):
-            path = call.arguments.get("path")
+        path_key = {"search_files": "root", "run_command": "cwd"}.get(call.name, "path")
+        if tool.source == "builtin" and call.name in (
+                "read_file", "get_symbols", "write_file", "edit_file", "list_dir",
+                "create_document", "grep_text", "search_files", "run_command"):
+            path = call.arguments.get(path_key)
             if isinstance(path, str) and re.match(r"^%MINIAGENT_TMP%([/\\]|$)", path):
                 try:
                     folder = scratch.directory()
                     target = os.path.abspath(folder + path[len("%MINIAGENT_TMP%"):])
                     if not scratch.contains(target):
                         raise ValueError("临时路径超出本轮目录")
-                    call = ToolCall(call.name, dict(call.arguments, path=target), call.id)
+                    call = ToolCall(call.name, {**call.arguments, path_key: target}, call.id)
                 except (OSError, ValueError, TypeError) as exc:
                     return "错误：无法使用临时目录：%s" % exc
         need_confirm = (tool.risky or call.name in self.confirm_tools) and not self.auto_confirm
@@ -631,29 +662,26 @@ class Agent(object):
         cost = time.time() - started
         event = {"name": call.name, "output": out, "seconds": round(cost, 2)}
         if tool.source == "builtin" and call.name == "create_document" and out.startswith("已新建 "):
-            event["document"] = out[len("已新建 "):]
+            event["document"] = os.path.abspath(os.path.join(self.cfg.get("workspace", "."), call.arguments["path"]))
         self.emit("tool_result", event)
         return out
 
     @staticmethod
     def _parse_text_calls(content: str) -> List[ToolCall]:
-        """从模型文本里解析 ```json {"tool":..., "arguments":{...}}``` 块。"""
-        calls: List[ToolCall] = []
-        for block in _JSON_BLOCK_RE.findall(content or ""):
-            block = block.strip()
-            try:
-                data = json.loads(block)
-            except Exception:
-                continue
-            items = data if isinstance(data, list) else [data]
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                name = item.get("tool") or item.get("name") or item.get("tool_name")
-                if not name:
-                    continue
-                args = item.get("arguments") or item.get("args") or item.get("parameters") or {}
-                if not isinstance(args, dict):
-                    args = {"value": args}
-                calls.append(ToolCall(str(name), args))
+        """只有整条回复是专用调用块时才执行，普通 JSON 示例始终作为正文。"""
+        match = _JSON_BLOCK_RE.fullmatch((content or "").strip())
+        if not match:
+            return []
+        try:
+            data = json.loads(match.group(1))
+        except ValueError:
+            return []
+        calls = []
+        for item in data if isinstance(data, list) else [data]:
+            if not isinstance(item, dict) or set(item) != {"tool", "arguments"}:
+                return []
+            name, args = item["tool"], item["arguments"]
+            if not isinstance(name, str) or not name.strip() or not isinstance(args, dict):
+                return []
+            calls.append(ToolCall(name, args))
         return calls

@@ -785,7 +785,7 @@ class FlatButton(tk.Frame):
                  border: Optional[str] = None, hover_border: Optional[str] = None,
                  font: Any = FONT_SMALL, padx: int = 10, pady: int = 4,
                  active_fg: Optional[str] = None, icon: Optional[Any] = None,
-                 radius: Any = 9):
+                 radius: Any = 9, anchor: str = "center"):
         bg = bg or CARD
         fg = fg or INK
         hover_bg = hover_bg or FIELD_BG
@@ -802,7 +802,7 @@ class FlatButton(tk.Frame):
             self, text=label, command=command, font=font, bg=bg, fg=fg,
             activebackground=hover_bg, activeforeground=active_fg or fg,
             relief="flat", bd=0, cursor="hand2", padx=padx, pady=pady,
-            highlightthickness=0, takefocus=0)
+            highlightthickness=0, takefocus=0, anchor=anchor)
         if icon is not None:
             self._btn.configure(image=icon, compound="left")
         self._btn.pack(fill="both", expand=True)
@@ -848,10 +848,12 @@ def flat_button(parent: Any, text: str, command: Callable[[], Any],
                 bg: Optional[str] = None, fg: Any = None, hover_bg: Optional[str] = None,
                 border: Optional[str] = None, hover_border: Optional[str] = None,
                 font: Any = FONT_SMALL, padx: int = 10, pady: int = 4,
-                active_fg: Optional[str] = None, icon: Optional[Any] = None) -> Any:
+                active_fg: Optional[str] = None, icon: Optional[Any] = None,
+                anchor: str = "center") -> Any:
     return FlatButton(parent, text, command, bg=bg, fg=fg, hover_bg=hover_bg,
                       border=border, hover_border=hover_border, font=font,
-                      padx=padx, pady=pady, active_fg=active_fg, icon=icon)
+                      padx=padx, pady=pady, active_fg=active_fg, icon=icon,
+                      anchor=anchor)
 
 
 def settings_button(parent, text, command, primary=False):
@@ -1058,6 +1060,34 @@ class RoundActionButton(tk.Button):
         else:
             kw.update(text="")
         tk.Button.configure(self, **kw)
+
+
+def settings_check(parent, text, variable, command, bold=False):
+    # Windows 原生勾号会继承文字颜色，深色主题下白框白勾看不清。
+    def mark(state):
+        def make():
+            raster = _Raster(72)
+            color = _hex_rgb(BLUE if state else MUTED)
+            box = [(18, 18), (54, 18), (54, 54), (18, 54)]
+            raster.polyline(box, 28, color, closed=True)
+            raster.polygon(box, color if state else _hex_rgb(CARD))
+            if state:
+                points = [(18, 36), (31, 49), (54, 23)] if state == 1 else [(19, 36), (53, 36)]
+                raster.polyline(points, 8, (255, 255, 255))
+            else:
+                raster.polyline(box, 16, _hex_rgb(CARD), closed=True)
+            return tk.PhotoImage(data=_b64(raster.to_png_bytes()))
+        return _cached("settings_check_%s_%s" % (_MODE, state), make)
+
+    return tk.Checkbutton(parent, text=text, variable=variable, command=command,
+                          indicatoron=False, image=mark(0), selectimage=mark(1),
+                          tristateimage=mark(2), tristatevalue=2, compound="left",
+                          anchor="w", justify="left", font=FONT_SMALL_BOLD if bold else FONT_SMALL,
+                          bg=CARD, selectcolor=CARD, fg=INK, activeforeground=INK,
+                          activebackground=FIELD_BG, disabledforeground=MUTED,
+                          bd=0, relief="flat", offrelief="flat", cursor="hand2",
+                          highlightthickness=1, highlightbackground=CARD, highlightcolor=BLUE,
+                          padx=7, pady=4)
 
 
 def _switch_image(enabled: bool) -> Any:
@@ -1277,7 +1307,7 @@ class CapsulePicker(object):
 
 
 class ActionMenu(object):
-    """白色悬浮操作菜单；items 为 [(icon_kind_or_None, text, hint, command)] 或 'sep'。"""
+    """跟随主题的悬浮操作菜单；items 为 [(icon_kind_or_None, text, hint, command)] 或 'sep'。"""
 
     def __init__(self, owner: Any, items: Sequence[Any]):
         self.owner = owner
@@ -1296,7 +1326,7 @@ class ActionMenu(object):
                 pass
         self.root._action_menu = self
 
-    def open(self, x: int, y: int, min_width: int = 190) -> None:
+    def open(self, x: int, y: int, min_width: int = 190, align_right: bool = False) -> None:
         pop = tk.Toplevel(self.root)
         self.pop = pop
         pop.overrideredirect(True)
@@ -1307,12 +1337,36 @@ class ActionMenu(object):
         pop.configure(bg=CARD, highlightthickness=1, highlightbackground=LINE)
         inner = tk.Frame(pop, bg=CARD, padx=5, pady=5)
         inner.pack(fill="both", expand=True)
+        enabled_rows = []
+        selected = [None]
+
+        def highlight(row):
+            for target, _, widgets in enabled_rows:
+                if target is row or target is selected[0]:
+                    for widget in widgets:
+                        widget.configure(bg=FIELD_BG if target is row else CARD)
+            selected[0] = row
+
+        def move(step):
+            if enabled_rows:
+                index = next((i for i, entry in enumerate(enabled_rows) if entry[0] is selected[0]),
+                             -1 if step > 0 else 0)
+                highlight(enabled_rows[(index + step) % len(enabled_rows)][0])
+            return "break"
+
+        def activate(event):
+            for target, run_action, _ in enabled_rows:
+                if target is selected[0]:
+                    return run_action()
+            return "break"
+
+        with_icons = any(item != "sep" and item[0] for item in self.items)
         for entry in self.items:
             if entry == "sep":
                 tk.Frame(inner, bg=LINE_SOFT, height=1).pack(fill="x", padx=6, pady=4)
                 continue
             icon_kind, text, hint, cmd = entry
-            row = tk.Frame(inner, bg=CARD, cursor="hand2")
+            row = tk.Frame(inner, bg=CARD, cursor="hand2" if cmd else "")
             row.pack(fill="x")
             widgets = [row]
             if icon_kind:
@@ -1322,8 +1376,13 @@ class ActionMenu(object):
                 ic.pack(side="left", padx=(6, 8), pady=7)
                 widgets.append(ic)
             else:
-                tk.Frame(row, bg=CARD, width=8).pack(side="left")
-            lbl = tk.Label(row, text=text, font=FONT_SMALL, bg=CARD, fg=INK, anchor="w")
+                spacer = tk.Frame(row, bg=CARD, width=31 if with_icons else 8)
+                spacer.pack(side="left", fill="y")
+                widgets.append(spacer)
+            color = RED if text.startswith(("删除", "从列表移除", "退出 MiniAgent")) else INK
+            if cmd is None:
+                color = FAINT
+            lbl = tk.Label(row, text=text, font=FONT_SMALL, bg=CARD, fg=color, anchor="w")
             lbl.pack(side="left", fill="x", expand=True, pady=7)
             widgets.append(lbl)
             if hint:
@@ -1337,24 +1396,26 @@ class ActionMenu(object):
                     self.root.after(10, action)
                 return "break"
 
-            def enter(event: Any = None, ws=widgets) -> None:
-                for w in ws:
-                    w.configure(bg=FIELD_BG)
-
-            def leave(event: Any = None, ws=widgets) -> None:
-                for w in ws:
-                    w.configure(bg=CARD)
-
             roundify(row, radius=7)
-            for w in widgets:
-                w.bind("<Button-1>", run)
-                w.bind("<Enter>", enter)
-                w.bind("<Leave>", leave)
+            if cmd is not None:
+                enabled_rows.append((row, run, widgets))
+                for w in widgets:
+                    w.bind("<Button-1>", run)
+                    w.bind("<Enter>", lambda event, target=row: highlight(target))
+                    w.bind("<Leave>", lambda event: highlight(None))
 
+        pop.bind("<Down>", lambda event: move(1))
+        pop.bind("<Up>", lambda event: move(-1))
+        pop.bind("<Return>", activate)
+        pop.bind("<space>", activate)
         pop.update_idletasks()
         pw = max(min_width, pop.winfo_reqwidth())
         ph = pop.winfo_reqheight()
         sw, sh = pop.winfo_screenwidth(), pop.winfo_screenheight()
+        if align_right:
+            x += self.owner.winfo_width() - pw
+            below = y + self.owner.winfo_height() + 6
+            y = below if below + ph <= sh - 12 else y - ph - 6
         if x + pw > sw - 8:
             x = max(4, sw - pw - 8)
         if y + ph > sh - 12:
@@ -1362,6 +1423,8 @@ class ActionMenu(object):
         pop.geometry("%dx%d+%d+%d" % (pw, ph, max(4, x), max(4, y)))
         _watch_popup(self.root, self)
         pop.bind("<Escape>", lambda e: self.close())
+        pop.bind("<FocusOut>", lambda e: self.close() if e.widget is pop else None)
+        pop.focus_set()
 
     def _outside(self, event: Any) -> None:
         pop = self.pop

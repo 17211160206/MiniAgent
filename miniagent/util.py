@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import logging
 import os
+import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
@@ -91,11 +94,58 @@ def short(value: Any, limit: int = 160) -> str:
 
 
 def api_request(url, headers, data=None, method=None):
-    """凭据只发给用户选择的地址，不能随重定向转发。"""
+    """所有请求头都不随重定向转发（自定义 api-key 等凭据头也不能跨域泄露）。"""
     request = urllib.request.Request(url, data=data, method=method)
+    # 部分网关会拦截 Python 默认标识，供应商自定义请求头仍可覆盖。
+    request.add_unredirected_header("User-Agent", "MiniAgent/1.0")
     for name, value in headers.items():
-        if name.lower() in ("authorization", "x-api-key"):
-            request.add_unredirected_header(name, value)
-        else:
-            request.add_header(name, value)
+        request.add_unredirected_header(name, value)
     return request
+
+
+
+def deep_merge(base: Any, override: Any) -> Any:
+    """字典递归合并：override 优先，嵌套字典保留未冲突的键，返回新对象。"""
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        return copy.deepcopy(override)
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def api_endpoint(base: str, endpoint: str) -> str:
+    """把接口路径放在查询参数之前，保留网关原有的参数编码。"""
+    parts = urllib.parse.urlsplit(base)
+    path, _, query = endpoint.partition("?")
+    return parts._replace(path=parts.path.rstrip("/") + "/" + path.lstrip("/"),
+                          query="&".join(filter(None, (parts.query, query))), fragment="").geturl()
+
+
+def normalize_base_url(base: Any, default_base: str = "", anthropic: bool = False) -> str:
+    """清理服务地址并补齐协议版本前缀，供拼 /chat/completions、/messages、/models 使用。
+
+    Anthropic：路径段无 v1（含 v1beta 等 v1 前缀版本段）时补 /v1。
+    OpenAI 兼容：路径中已有 v1、v4、v1beta 等版本段保留原样，否则补 /v1。
+    只修改 URL 的 path 部分，避免带 query 时把版本号拼到问号后面。
+    """
+    url = str(base or "").strip()
+    if not url:
+        url = str(default_base or "").strip().rstrip("/")
+    if not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        path = (parts.path or "").rstrip("/")
+        segs = [s.lower() for s in path.split("/") if s]
+        if anthropic:
+            has_ver = any(s.startswith("v1") for s in segs)
+        else:
+            has_ver = any(re.match(r"^v\d", s) for s in segs)
+        new_path = path if has_ver else path + "/v1"
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, ""))
+    except Exception:
+        return url

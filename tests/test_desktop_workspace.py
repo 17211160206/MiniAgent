@@ -62,6 +62,54 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIsNone(app.check_process)
         win._close()
 
+    def test_themed_sidebar_and_copy_menus(self):
+        from types import SimpleNamespace
+        app = self.make_app()
+        root = app.root
+        root.deiconify()
+        app._refresh_sessions()
+        root.update()
+        app._show_view_menu(app.text)
+        self.assertIsInstance(root._action_menu, d.ui_theme.ActionMenu)
+        key = d.db.workspace_key(str(self.a))
+        app._popup_project_menu(key, 50, 50)
+        self.assertEqual(app._menu_open_key, key)
+        app._popup_session_menu(app.current_sid, 50, 50)
+        self.assertIsNone(app._menu_open_key)
+        self.assertEqual(root._action_menu.items[-1][1], "删除")
+        with patch.object(app, "_copy_text") as copy:
+            next(row[-1] for row in root._action_menu.items if row[1] == "复制 sessionId")()
+            copy.assert_called_once_with(app.current_sid)
+        event = SimpleNamespace(x_root=50, y_root=50)
+        app.text.tag_remove("sel", "1.0", "end")
+        app._text_menu(event)
+        self.assertIsNone(root._action_menu.items[0][-1])
+        app._bubble_menu(event, "消息内容", app.text)
+        with patch.object(app, "_copy_text") as copy:
+            root._action_menu.items[-1][-1]()
+            copy.assert_called_once_with("消息内容")
+        root._action_menu.close()
+
+    def test_themed_tray_menu_when_hidden(self):
+        app = self.make_app()
+        root = app.root
+        root.withdraw()
+        app.tray_hidden = True
+        app._tray_action("menu")
+        root.update()
+        menu = root._action_menu
+        self.assertTrue(menu.pop.winfo_viewable())
+        self.assertEqual(root.state(), "withdrawn")
+        with patch.object(app, "on_close") as close:
+            menu.items[-1][-1]()
+            close.assert_called_once_with(force=True)
+        menu.close()
+        app._tray_action("menu")
+        root._action_menu.items[0][-1]()
+        root.update()
+        self.assertFalse(app.tray_hidden)
+        self.assertTrue(root.winfo_viewable())
+
     def test_tray_background(self):
         from datetime import datetime
         from miniagent import schedule as s
@@ -237,13 +285,70 @@ class WorkspaceTests(unittest.TestCase):
                 result = agent._run_tool(ToolCall("write_file", {"path": path.name, "content": value}))
                 self.assertIn("已写入", result)
         self.assertIn("+第二次", d.changes.preview(mid, str(path)))
-        app.open_tasks()
-        app.task_tree.selection_set(str(mid))
-        win = app._open_changes()
+        d.db.set_task_status(mid, "已停止", True)
+        app._show_page(0)
+        self.assertIn(mid, app.change_buttons)
+        win = app._open_changes(mid)
         win.update_idletasks()
         self.assertTrue(win.winfo_exists())
-        d.changes.undo(mid, [str(path)])
+        buttons = {w.cget("text"): w for w in win.winfo_children() if isinstance(w, d.ui_theme.FlatButton)}
+        with patch.object(d.messagebox, "askyesno", return_value=False) as ask:
+            buttons["撤销选中"].invoke()
+            self.assertIn(str(path), ask.call_args[0][1])
+            self.assertTrue(d.changes.records(mid))
+            ask.return_value = True
+            buttons["撤销选中"].invoke()
         self.assertEqual(path.read_bytes(), "一".encode())
+        self.assertFalse(d.changes.records(mid))
+        self.assertFalse(win.winfo_exists())
+        self.assertEqual(str(app.change_buttons[mid].cget("state")), "disabled")
+        app._show_page(0)
+        self.assertNotIn(mid, app.change_buttons)
+        app.input.insert("end", "撤销刚才的文件修改")
+        with patch.object(d.messagebox, "showinfo") as info:
+            app.send()
+            self.assertIn("已过期或已撤销", info.call_args[0][1])
+        self.assertEqual(app.input.get("1.0", "end-1c"), "")
+
+    def test_chat_undo_opens_local_preview(self):
+        from miniagent.llm import LLMResponse, ToolCall
+        app = self.make_app()
+        agent = app.rt.agent
+        self.assertNotIn("undo_file_changes", agent.registry.names())
+        path = self.a / "文件.txt"
+        extra = self.a / "新增.txt"
+        calls = [ToolCall("write_file", {"path": f.name, "content": "修改"}, str(i))
+                 for i, f in enumerate((path, extra))]
+        replies = [LLMResponse("", calls), LLMResponse("处理结束")]
+        with patch.object(app, "_ask", return_value=True), patch("desktop.threading.Thread.start"), \
+                patch.object(agent.llm, "chat", side_effect=replies):
+            app.send("改写")
+            mid = app.task_mid
+            app._chat_worker("改写")
+            while not app.events.empty():
+                app._handle(app.events.get_nowait())
+        self.assertIn(mid, app.change_buttons)
+        app._show_page(0)
+        with patch.object(app, "_open_changes") as preview, patch.object(app, "_send_message") as send:
+            for prompt in ("撤销刚才的文件修改", "把刚才的文件全部恢复原样"):
+                app.send(prompt)
+                preview.assert_called_with(mid)
+            send.assert_not_called()
+        win = app._open_changes(mid)
+        buttons = {w.cget("text"): w for w in win.winfo_children() if isinstance(w, d.ui_theme.FlatButton)}
+        with patch.object(d.messagebox, "askyesno", return_value=True), patch.object(d.messagebox, "showerror") as error:
+            path.write_bytes(b"edited later")
+            buttons["撤销整轮"].invoke()
+            self.assertIn("文件已变化", error.call_args[0][1])
+            self.assertEqual(path.read_bytes(), b"edited later")
+            self.assertTrue(extra.exists())
+            path.write_bytes("修改".encode())
+            buttons["撤销选中"].invoke()
+            self.assertEqual(len(d.changes.records(mid)), 1)
+            self.assertIn("1 个文件", app.change_buttons[mid].cget("text"))
+            buttons["撤销整轮"].invoke()
+        self.assertEqual(path.read_bytes(), "一".encode())
+        self.assertFalse(extra.exists())
         self.assertFalse(d.changes.records(mid))
 
     def test_command_snapshot(self):
@@ -306,31 +411,71 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(c.records(mid))
         self.assertEqual(path.read_bytes(), b"new")
 
-    def test_task_center(self):
+    def test_search_request_across_pages(self):
         app = self.make_app()
-        app.open_tasks()
         first = d.db.create_session("资料", workspace=str(self.a))
         second = d.db.create_session("表格", workspace=str(self.b))
-        d.db.add_message(first, "user", "你好")
-        self.assertFalse(d.db.list_tasks())
-        mid = d.db.add_message(first, "user", "汇总")
+        d.db.add_message(first, "user", "更早汇总ABC")
+        mid = d.db.add_message(first, "user", "汇总ABC")
         d.db.set_task_status(mid, "已完成")
         d.db.add_message(first, "assistant", "汇总结果")
         for i in range(d.PAGE_SIZE):
             d.db.add_message(first, "user", str(i))
         other = d.db.add_message(second, "user", "核对")
         d.db.set_task_status(other, "执行中")
-        app._refresh_tasks()
-        self.assertEqual(app.task_tree.item(str(other), "values")[0], "已中断")
-        app.task_tree.selection_set(str(mid))
-        app._open_task()
+        d.db.add_message(second, "assistant", "汇总ABC")
+        app._refresh_sessions()
+        self.assertEqual(app._session_items[second][0].time_lbl.cget("text"), "中断")
+        app.session_filter.set("汇总abc")
+        app._refresh_sessions()
+        self.assertNotIn(second, app._session_items)
+        item, select, _ = app._session_items[first]
+        self.assertEqual(item.match_id, mid)
+        select.invoke()
         self.assertEqual(app.current_sid, first)
         self.assertEqual(app.page_index, 1)
         self.assertIn("汇总结果", app.text.get("1.0", "end"))
+        view = app._user_bubbles[-1]["view"]
+        self.assertEqual(view.get(*view.tag_ranges("match")), "汇总ABC")
         d.db.delete_session(first)
         self.assertEqual([r[0] for r in d.db.list_tasks()], [other])
         d.db.delete_session(second)
         self.assertFalse(d.db.list_tasks())
+
+    def test_bubble_height_after_hidden_layout(self):
+        app = self.make_app()
+        app.root.withdraw()
+        app._clear_view()
+        app._append_user_text("还有其他东西呢，比如skill之类的")
+        item = app._user_bubbles[-1]
+        app.root.update()
+        line = app._bubble_font.metrics("linespace")
+        self.assertLess(item["frame"].winfo_reqheight(), line * 2 + 24)
+        app.root.attributes("-alpha", 0)
+        app.root.geometry("1100x720")
+        app.root.deiconify()
+        app.root.update()
+        self.assertEqual(item["frame"].winfo_height(), line + 22)
+        app._append_user_text("第一行\n第二行\n第三行")
+        app.root.update()
+        self.assertEqual(app._user_bubbles[-1]["frame"].winfo_height(), line * 3 + 22)
+
+    def test_send_pins_after_user_bubble(self):
+        app = self.make_app()
+        app.root.attributes("-alpha", 0)
+        app.root.geometry("880x600")
+        app.root.deiconify()
+        app.root.update()
+        app.page_count = 1
+        app._rich_answer("旧消息\n" * 150)
+        app.root.update()
+        app._scroll_chat("moveto", 0)
+        self.assertFalse(app.follow_output)
+        with patch("desktop.threading.Thread.start"):
+            app.send("新消息\n" * 8)
+            app.root.update()
+        self.assertTrue(app.follow_output)
+        self.assertAlmostEqual(app.text.yview()[1], 1, places=3)
 
     def test_live_progress_and_steering(self):
         from miniagent.llm import LLMResponse, ToolCall
@@ -345,8 +490,11 @@ class WorkspaceTests(unittest.TestCase):
                 kwargs["on_delta"]("先读文件")
                 return LLMResponse("先读文件", [ToolCall("update_plan", plan)])
             if len(requests) == 2:
+                app.follow_output = False
                 app.input.insert("1.0", "只看文件名")
-                app.inject_btn.invoke()
+                app._sync_send_buttons()
+                app.send_button.invoke()
+                self.assertTrue(app.follow_output)
                 self.assertIn("待送入", app.live_label.cget("text"))
                 return LLMResponse("", [ToolCall("read_file", {"path": "文件.txt"}, "old")])
             kwargs["on_delta"]("新的回答")
@@ -373,6 +521,91 @@ class WorkspaceTests(unittest.TestCase):
                       if isinstance(w, d.ui_theme.FlatButton) and "执行过程" in w.cget("text"))
         toggle.invoke()
         self.assertFalse(app.text.tag_cget(app.process_tag, "elide"))
+
+    def test_balance_hidden_for_non_deepseek_channel(self):
+        app = self.make_app()
+        app.refresh_balance()
+        self.assertEqual(app.balance_label.winfo_manager(), "")
+        self.assertEqual(app.balance_var.get(), "")
+        app.refresh_balance(manual=True)
+        self.assertNotIn("DeepSeek", app.status_var.get())
+
+        app.rt.cfg.set("provider", "openai_compat")
+        app.rt.cfg.set("api_base", "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic")
+        app.rt.cfg.set("api_key", "sk-test")
+        app.refresh_balance()
+        self.assertEqual(app.balance_label.winfo_manager(), "")
+
+        with patch.object(d.threading.Thread, "start",
+                          lambda t: t._target() if t._target else None), \
+                patch.object(d.deepseek_api, "get_balance", return_value={
+                    "currency": "CNY", "total": "12.34", "is_available": True}):
+            app.rt.cfg.set("api_base", "https://api.deepseek.com/v1")
+            app.refresh_balance()
+            self.assertEqual(app.balance_label.winfo_manager(), "pack")
+            app.balance_var.set("余额：¥12.34")
+            # 消费后台放入队列的余额结果，确认数值正常落回标签。
+            app._handle(app.events.get_nowait())
+            self.assertEqual(app.balance_var.get(), "余额：¥12.34")
+
+        app.rt.cfg.set("api_base", "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic")
+        app.refresh_balance()
+        self.assertEqual(app.balance_label.winfo_manager(), "")
+
+    def test_history_replay_shows_folded_process(self):
+        app = self.make_app()
+        sid = app.current_sid
+        d.db.add_message(sid, "user", "帮我看下文件")
+        protocol = [
+            {"role": "assistant", "content": "先读一下文件",
+             "reasoning_content": "用户要看文件，我先调用 read_file",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "read_file",
+                                          "arguments": '{"path": "文件.txt"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "read_file",
+             "content": "文件开头\n" + "详细内容行\n" * 60},
+            {"role": "assistant", "content": "最终结论：文件正常", "reasoning_content": ""},
+        ]
+        d.db.add_message(sid, "assistant", "最终结论：文件正常", {"protocol": protocol})
+        latest = d.db.recent_messages(sid, 10)[-1]
+        self.assertIn("protocol", latest)
+        self.assertEqual(len(latest["protocol"]), 3)
+
+        other = d.db.create_session("另一个会话")
+        app._load_session(other)
+        app._load_session(sid)
+        body_tags = [tag for tag in app.text.tag_names() if tag.startswith("hp_body_")]
+        self.assertEqual(len(body_tags), 1)
+        body_tag = body_tags[0]
+        self.assertEqual(str(app.text.tag_cget(body_tag, "elide")), "1")
+        visible_dump = app.text.get("1.0", "end")
+        self.assertIn("用户要看文件，我先调用 read_file", visible_dump)
+        self.assertIn("先读一下文件", visible_dump)
+        self.assertEqual(visible_dump.count("最终结论：文件正常"), 1)
+        full_text = "文件开头\n" + "详细内容行\n" * 60
+        self.assertNotIn(full_text.strip(), visible_dump)
+
+        toggle = next(w for w in app.text.winfo_children()
+                      if isinstance(w, d.ui_theme.FlatButton) and "执行过程" in w.cget("text"))
+        self.assertTrue(toggle.cget("text").startswith("▸"))
+        toggle.invoke()
+        self.assertEqual(str(app.text.tag_cget(body_tag, "elide")), "0")
+        self.assertTrue(toggle.cget("text").startswith("▾"))
+
+        link_tags = sorted(t for t in app.text.tag_names() if t.startswith("hp_link_"))
+        self.assertTrue(link_tags)
+        toggle_link = app._hp_actions[link_tags[0]]
+        toggle_link()
+        self.assertIn(full_text.strip(), app.text.get("1.0", "end"))
+        link_line = app.text.get(link_tags[0] + ".first", link_tags[0] + ".first lineend")
+        self.assertIn("收起完整结果", link_line)
+        toggle_link()
+        self.assertIn("查看完整结果", app.text.get(link_tags[0] + ".first", link_tags[0] + ".first lineend"))
+        toggle.invoke()
+        self.assertEqual(str(app.text.tag_cget(body_tag, "elide")), "1")
+        # 清屏后历史回放的临时 tag 不应残留累积。
+        app._clear_view()
+        self.assertFalse([t for t in app.text.tag_names() if t.startswith("hp_")])
 
     def test_resume_truncated_after_reload(self):
         from miniagent.llm import LLMResponse, ToolCall, OutputLimit
@@ -449,6 +682,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("未完成", app.progress_rows.get(2))
         app._clear_view()
         self.assertFalse(app.progress_panel.winfo_manager())
+
+    def test_recovered_tool_failure(self):
+        import time
+        from miniagent.llm import LLMResponse, MockLLM, ToolCall
+        app = self.make_app()
+        app.rt.agent.llm = MockLLM({}, [
+            LLMResponse("", [ToolCall("read_file", {"path": "missing.txt"}, "first")]),
+            LLMResponse("", [ToolCall("get_time", {}, "second")]),
+            LLMResponse("已获取时间")])
+        app.send("现在几点")
+        end = time.monotonic() + 5
+        while app.busy and time.monotonic() < end:
+            app.root.update()
+        self.assertFalse(app.busy)
+        self.assertEqual([step["progress"] for step in app._tool_cards], ["失败", "完成"])
+        self.assertEqual(d.db.list_tasks()[0][1:3], (app.current_sid, "已完成"))
+        item = app._session_items[app.current_sid][0]
+        item.last_status = "有失败"
+        app._session_badge(item)
+        self.assertNotEqual(item.time_lbl.cget("text"), "异常")
 
     def test_replay_after_reload_and_compression(self):
         import time
@@ -601,8 +854,7 @@ class WorkspaceTests(unittest.TestCase):
         app.rt.cfg.set("api_base", "https://third.invalid")
         win = app.open_settings(page="model")
         base = "https://api.deepseek.com/v1"
-        self.assertEqual(win.base_var.get(), base)
-        self.assertEqual(win.key_var.get(), "")
+        self.assertFalse(hasattr(win, "key_entry"))
         win._edit_provider_dialog({"name": "DeepSeek", "type": "openai", "api_base": base})
         def values(widget):
             for child in widget.winfo_children():
@@ -611,6 +863,8 @@ class WorkspaceTests(unittest.TestCase):
                 yield from values(child)
         popup = next(w for w in win.winfo_children() if isinstance(w, d.tk.Toplevel))
         self.assertIn(base, list(values(popup)))
+        self.assertNotIn("https://third.invalid", list(values(popup)))
+        self.assertEqual(app.rt.cfg.get("api_base"), "https://third.invalid")
         popup.destroy()
         win._close(checked=True)
 

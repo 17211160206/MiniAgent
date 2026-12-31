@@ -110,8 +110,18 @@ def _apply_caption_style(win: Any, dark: bool = True) -> None:
 
 def _schedule_caption_style(win: Any, dark: bool = True) -> None:
     _apply_caption_style(win, dark)
-    for delay in (80, 300):
-        try:
-            win.after(delay, lambda: _apply_caption_style(win, dark))
-        except Exception:
-            pass
+    # Python 3.7 的 Tkinter 会复用已销毁控件的命令名，不能把旧定时器留给新按钮。
+    timers = getattr(win, "_caption_timers", None)
+    if timers is None:
+        timers = win._caption_timers = []
+
+        def cancel_caption(event):
+            if event.widget is win:
+                for timer in timers:
+                    win.after_cancel(timer)
+                timers.clear()
+
+        win.bind("<Destroy>", cancel_caption, add="+")
+    for timer in timers:
+        win.after_cancel(timer)
+    timers[:] = [win.after(delay, _apply_caption_style, win, dark) for delay in (80, 300)]

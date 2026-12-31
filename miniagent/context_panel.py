@@ -2,8 +2,9 @@
 import json
 import re
 import threading
+import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 from . import attachments, db, ui_theme
 from .context import capacity, estimate
@@ -176,10 +177,38 @@ def _summarize_with_retry(app, sid, plan, instruction):
                 raise
 
 
-def _lock_busy(app, status):
+def _lock_busy(app, plan, auto=False):
     app.busy = True
     app.send_button.configure(state="disabled")
-    app._set_status(status)
+    title = "发送前正在压缩上下文" if auto else "正在压缩上下文"
+    app._set_status(title + "…")
+    app.live_bar.grid(row=3, column=0, columnspan=2, sticky="ew")
+    spinner = tk.Canvas(app.live_bar, width=18, height=18, highlightthickness=0,
+                        bg=ui_theme.BLUE_BG)
+    spinner.pack(side="left", before=app.live_label, padx=(12, 0))
+    arc = spinner.create_arc(2, 2, 16, 16, style="arc", extent=265, width=2, outline=ui_theme.BLUE)
+    started = time.monotonic()
+    app._compact_spinner = spinner
+
+    def tick():
+        elapsed = time.monotonic() - started
+        spinner.itemconfigure(arc, start=(-elapsed * 300) % 360)
+        app.live_label.configure(text="%s · %d 条早期消息 · %d 秒%s" % (
+            title, len(plan["source"]), int(elapsed), " · 完成后自动发送" if auto else ""))
+        spinner.timer = spinner.after(60, tick)
+
+    tick()
+
+
+def _finish_busy(app):
+    spinner = getattr(app, "_compact_spinner", None)
+    if spinner is not None:
+        spinner.after_cancel(spinner.timer)
+        spinner.destroy()
+        app._compact_spinner = None
+        app.live_bar.grid_remove()
+        app.live_label.configure(text="")
+    app._set_idle()
 
 
 def _start_worker(app, kind, plan, instruction="", extra=None, on_local=None):
@@ -209,7 +238,7 @@ def compact_now(app, instruction=""):
         app._set_status("对话还不长，暂时不用压缩")
         app._append_hint("当前对话还不长，暂时没有需要压缩的旧内容。")
         return False
-    _lock_busy(app, "正在压缩上下文…")
+    _lock_busy(app, plan)
     _start_worker(app, "compact_done", plan, instruction,
                   extra={"total_before": _dialog_tokens(app)})
     return True
@@ -227,14 +256,31 @@ def start_auto_compact(app, callback):
     if not plan:
         callback()
         return
-    _lock_busy(app, "上下文快满了，正在自动压缩…")
-    app._append_hint("上下文快满了，正在自动整理早期对话，完成后自动发送你的消息…")
+    _lock_busy(app, plan, auto=True)
     _start_worker(app, "auto_compact_done", plan,
                   extra={"callback": callback, "total_before": _dialog_tokens(app)})
 
 
+def _save_compaction(app, data, auto):
+    sid, plan = data["sid"], data["plan"]
+    db.save_summary(sid, plan["boundary"], data["summary"], auto, data.get("total_before"),
+                    expected=plan["old_boundary"])
+    app._sync_memory(sid)
+    after = _dialog_tokens(app)
+    # 摘要和卡片已一同保存，占用统计失败也不影响继续对话。
+    try:
+        db.save_compaction_usage(sid, plan["boundary"], after)
+    except Exception:
+        import logging
+        logging.exception("压缩用量保存失败")
+    if app.page_index:
+        app._show_page(0)
+    else:
+        compact_card(app, dict(data, after=after, auto=auto))
+
+
 def on_compact_done(app, data):
-    app._set_idle()
+    _finish_busy(app)
     sid = data.get("sid")
     if sid != app.current_sid:
         return
@@ -242,27 +288,21 @@ def on_compact_done(app, data):
         app._set_status("压缩未完成，原内容已保留")
         app._append_hint("这次没能压缩成摘要，原对话内容保持不变。可以稍后再点一次。")
         return
-    plan = data["plan"]
     try:
-        db.save_summary(sid, plan["boundary"], data["summary"])
+        _save_compaction(app, data, False)
     except Exception as exc:
         app._set_status("压缩结果未保存")
         app._append_hint("压缩结果没保存上：%s" % exc)
         return
-    app._sync_memory(sid)
     app._set_status("上下文已压缩")
-    _compact_card(app, data, _dialog_tokens(app), auto=False)
 
 
 def on_auto_compact_done(app, data):
-    app._set_idle()
+    _finish_busy(app)
     sid = data.get("sid")
     if sid == app.current_sid and "summary" in data:
-        plan = data["plan"]
         try:
-            db.save_summary(sid, plan["boundary"], data["summary"])
-            app._sync_memory(sid)
-            _compact_card(app, data, _dialog_tokens(app), auto=True)
+            _save_compaction(app, data, True)
         except Exception as exc:
             app._append_hint("自动压缩没保存上（%s），已保留原上下文继续。" % exc)
     elif sid == app.current_sid:
@@ -272,63 +312,71 @@ def on_auto_compact_done(app, data):
         callback()
 
 
-def _compact_card(app, data, after, auto=False):
+def compact_card(app, data):
+    auto, after, summary = data["auto"], data["after"], data["summary"]
     card = tk.Frame(app.text, bg=ui_theme.CARD, highlightthickness=1,
                     highlightbackground=ui_theme.LINE, padx=14, pady=10)
     head = tk.Frame(card, bg=ui_theme.CARD)
     head.pack(fill="x")
-    tk.Label(head, text="✓ 已自动压缩上下文" if auto else "✓ 上下文已压缩", bg=ui_theme.CARD,
+    title = "✓ 已自动压缩上下文" if auto else "✓ 上下文已压缩"
+    tk.Label(head, text="此前消息已纳入摘要" if auto is None else title, bg=ui_theme.CARD,
              fg=ui_theme.BLUE, font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
-    before_total = data.get("total_before") or after
-    tk.Label(head, text="   对话占用 %s → %s" % (fmt(before_total), fmt(after)),
-             bg=ui_theme.CARD, fg=ui_theme.MUTED, font=("Microsoft YaHei UI", 10)).pack(side="left")
-    ui_theme.flat_button(head, "查看摘要", lambda: show_summary(app, app.root),
+    if data.get("total_before") is not None and after is not None:
+        tk.Label(head, text="   对话占用 %s → %s" % (fmt(data["total_before"]), fmt(after)),
+                 bg=ui_theme.CARD, fg=ui_theme.MUTED, font=("Microsoft YaHei UI", 10)).pack(side="left")
+    ui_theme.flat_button(head, "查看摘要", lambda: show_summary(app, app.root, summary),
                          bg=ui_theme.FIELD_BG, fg=ui_theme.BLUE, hover_bg=ui_theme.BLUE_BG,
                          padx=10, pady=2).pack(side="right", padx=(20, 0))
     app._embed(card)
 
-    def scroll_card_into_view():
-        try:
-            app.text.yview_moveto(1.0)
-        except tk.TclError:
-            pass
-    app.root.after_idle(scroll_card_into_view)
+    if app.follow_output and not app.rendering_page:
+        app._queue_bottom()
 
 
-def show_summary(app, parent):
-    """只读查看当前生效的交接摘要。"""
-    bg, card = ui_theme.BG, ui_theme.CARD
-    win = tk.Toplevel(parent, bg=bg)
-    win.title("历史摘要")
-    win.transient(app.root)
-    win.minsize(520, 340)
-    win.grab_set()
-    tk.Label(win, text="较早对话已整理为下面的摘要，模型目前看到的是「摘要 + 最近原文」。原聊天记录完整保留。",
-             bg=bg, fg=ui_theme.MUTED, wraplength=490, justify="left", anchor="w",
-             font=("Microsoft YaHei UI", 10)).pack(fill="x", padx=16, pady=(14, 10))
-    box = tk.Frame(win, bg=card, highlightthickness=1, highlightbackground=ui_theme.LINE)
-    box.pack(fill="both", expand=True, padx=16)
-    body = tk.Text(box, width=68, height=14, wrap="word", padx=12, pady=10, bd=0,
-                   highlightthickness=0, bg=card, fg=ui_theme.INK, font=("Microsoft YaHei UI", 11),
-                   spacing1=2, spacing3=2, selectbackground=ui_theme.SELECT_BG,
-                   selectforeground=ui_theme.INK)
-    body.insert("1.0", app.rt.memory.summary or "（当前没有摘要）")
+def show_summary(app, parent, snapshot=None):
+    """使用主窗口内的弹层，不创建带系统标题栏的独立窗口。"""
+    dismiss(app)
+    text = snapshot or app.rt.memory.summary or "（当前没有摘要）"
+    bg = ui_theme.CARD
+    win = tk.Frame(parent, bg=bg, highlightthickness=1, highlightbackground=ui_theme.LINE)
+    win.place(relx=.5, rely=.5, anchor="center", width=min(740, max(320, parent.winfo_width()-48)),
+              height=min(580, max(240, parent.winfo_height()-64)))
+    win.lift()
+    head = tk.Frame(win, bg=bg)
+    head.pack(fill="x", padx=18, pady=(14, 6))
+    tk.Label(head, text="历史摘要", bg=bg, fg=ui_theme.INK,
+             font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+
+    def copy_summary():
+        parent.clipboard_clear()
+        parent.clipboard_append(text)
+        copy_button.configure(text="已复制")
+
+    ui_theme.flat_button(head, "关闭", win.destroy, bg=bg, fg=ui_theme.MUTED,
+                         hover_bg=ui_theme.FIELD_BG, padx=10, pady=4).pack(side="right")
+    copy_button = ui_theme.flat_button(head, "复制摘要", copy_summary, bg=ui_theme.BLUE_BG,
+                                       fg=ui_theme.BLUE, hover_bg=ui_theme.FIELD_BG, padx=10, pady=4)
+    copy_button.pack(side="right", padx=6)
+    note = ("这是当时保存的摘要，当前对话已使用更新的版本。" if text != app.rt.memory.summary else
+            "模型将结合这份摘要和最近的对话继续回答。原聊天记录完整保留。")
+    tk.Label(win, text=note,
+             bg=bg, fg=ui_theme.MUTED, anchor="w", justify="left", wraplength=max(260, min(680, parent.winfo_width()-96)), font=("Microsoft YaHei UI", 10)).pack(
+                 fill="x", padx=20, pady=(0, 12))
+    tk.Frame(win, height=1, bg=ui_theme.LINE).pack(fill="x")
+    box = tk.Frame(win, bg=ui_theme.BG)
+    box.pack(fill="both", expand=True, padx=1, pady=1)
+    body = tk.Text(box, width=1, height=1, wrap="word", pady=10, bd=0, highlightthickness=0,
+                   bg=ui_theme.BG, fg=ui_theme.INK, font=("Microsoft YaHei UI", 11))
+    scroll = ttk.Scrollbar(box, command=body.yview)
+    body.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
     body.pack(fill="both", expand=True)
-    body.config(state="disabled")
-
-    footer = tk.Frame(win, bg=bg)
-    footer.pack(fill="x", padx=16, pady=12)
-    ui_theme.flat_button(footer, "关闭", win.destroy, bg=card, fg=ui_theme.MUTED,
-                         hover_bg=ui_theme.FIELD_BG, border=ui_theme.LINE, font=("Microsoft YaHei UI", 10),
-                         padx=14, pady=5).pack(side="right")
-    ui_theme.auto_round(win)
-    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    ui_theme.roundify(win, radius=12, outline=ui_theme.LINE)
     win.update_idletasks()
-    try:
-        win.wm_attributes("-topmost", True)
-        win.after(150, lambda: win.wm_attributes("-topmost", False))
-    except tk.TclError:
-        pass
+    app._render_summary(body, text)
+    body.bind("<Escape>", lambda e: win.destroy() or "break")
+    win.grab_set()
+    body.focus_set()
     return win
 
 

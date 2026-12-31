@@ -188,7 +188,7 @@ class Skills(object):
         """注册 use_skill 工具：模型按需加载技能正文。"""
         skills = self
 
-        @tool(description="加载指定技能的详细指令（先看 /skills 列表再用）")
+        @tool(description="加载技能正文。单文件技能只用 use_skill，技能包另有资料时再用 skill_reference")
         def use_skill(name: str) -> str:
             """按名称加载技能正文。
             :param name: 技能名称
@@ -200,22 +200,30 @@ class Skills(object):
 
         registry.register_func(use_skill, source="skill")
 
-        @tool(description="列出已启用技能包的目录（默认根目录），或读取包内文本，例如 references/rules.md")
+        @tool(description="仅用于技能包，列目录或按包内相对路径读取资料，如 references/rules.md。正文用 use_skill")
         def skill_reference(name: str, path: str = ".") -> str:
             """读取技能目录里的参考文件。
             :param name: 技能名称
             :param path: 包内相对路径
             """
             skill = skills.get(name)
-            if not skill or Path(skill.path).name.lower() != "skill.md":
-                return "没有可用的技能包"
+            if not skill:
+                return "没有这个技能或未启用：%s。可用：%s" % (name, ", ".join(skills.names()) or "（空）")
+            if Path(skill.path).name.lower() != "skill.md":
+                return "该技能为单文件技能，无包内资源，正文请用 use_skill 加载。"
             file = skills.resource(Path(skill.path).parent / path, name)
             if not file:
                 return "错误：请指定技能包内存在的目录或文本资料"
             if file.is_dir():
-                return "\n".join(sorted(p.name for p in file.iterdir())[:300]) or "空目录"
+                root = Path(skill.path).parent
+                names = sorted(p.name + ("/" if p.is_dir() else "") for p in file.iterdir())
+                header = "包根目录：%s\n当前目录：%s" % (root, file.relative_to(root).as_posix())
+                if len(names) > 300:
+                    header += "\n[已截断，显示前 300 条，共 %d 条]" % len(names)
+                return header + "\n" + ("\n".join(names[:300]) or "（空目录）")
             with file.open(encoding="utf-8-sig") as stream:
-                return stream.read(24000)
+                text = stream.read(24001)
+                return text if len(text) <= 24000 else text[:24000] + "\n[已截断，可用 read_file 分段读取]"
 
         registry.register_func(skill_reference, source="skill")
 

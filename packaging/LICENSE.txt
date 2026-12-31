@@ -1,4 +1,4 @@
-MiniAgent（灵枢）—— 轻量可扩展 AI Agent
+MiniAgent —— 轻量可扩展 AI Agent
 
 版权所有 (c) 2026 米小爱 / 视觉曙光项目
 

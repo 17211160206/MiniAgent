@@ -30,13 +30,14 @@ DEFAULTS: Dict[str, Any] = {
     "output_limit_version": 1,
     "timeout": 120,
     "stream": True,
+    "use_ripgrep": False,  # 可选，用 PATH 中的 rg 枚举搜索文件
     "fallback_text_protocol": True,  # 模型不支持 function calling 时降级为 JSON 块协议
     # ── 模型目录（插件化）：为空时自动由上面四个标量包装成一条「默认模型」──
     "models": [],
     "active_model": "",
     "providers": [],
     # ── 行为 ──
-    "system_prompt": "你是 MiniAgent（灵枢），一个务实、高效的本地 AI 助手。"
+    "system_prompt": "你是 MiniAgent，一个务实、高效的本地 AI 助手。"
                      "用中文回答；先给结论再展开；不确定就说不确定，不编造。"
                      "能调用工具时优先调用工具拿到事实，再回答。",
     "mode": "standard",           # minimal / standard / code / creator
@@ -69,6 +70,14 @@ ENV_MAP = {
 }
 
 
+def clean_system_prompt(text: str) -> str:
+    """只清理旧版默认提示词开头的「灵枢」括注，用户自定义提示词里的同名文字不动。"""
+    s = text.lstrip()
+    if s.startswith("你是 MiniAgent（灵枢）"):
+        return text[:len(text) - len(s)] + "你是 MiniAgent" + s[len("你是 MiniAgent（灵枢）"):]
+    return text
+
+
 def key_needs_reentry(old_base, new_base, old_key, new_key):
     """换地址时让用户明确输入密钥，连同一路径下的不同网关也要区分。"""
     def address(value):
@@ -85,6 +94,8 @@ class Config(object):
         if data:
             self._merge(self._data, data)
         self.session_workspace = ""
+        # 当前生效模型在内存中的参数覆盖（如 context_window），不落盘到顶层标量
+        self.model_overrides: Dict[str, Any] = {}
         self.path = path
         self.apply_env()
 
@@ -103,6 +114,8 @@ class Config(object):
         # 桌面会话的目录只在当前进程生效，保存模型设置时不写入全局配置。
         if key == "workspace" and self.session_workspace:
             return self.session_workspace
+        if key in self.model_overrides and self.model_overrides[key]:
+            return self.model_overrides[key]
         cur: Any = self._data
         for part in str(key).split("."):
             if isinstance(cur, dict) and part in cur:
@@ -148,6 +161,16 @@ class Config(object):
                     # 老版本保存配置时也会写入默认的 4096。新版显式设置的 4096 仍然有效。
                     if "output_limit_version" not in data and data.get("max_tokens") == 4096:
                         data["max_tokens"] = 0
+                    old_prompt = data.get("system_prompt")
+                    if isinstance(old_prompt, str):
+                        new_prompt = clean_system_prompt(old_prompt)
+                        if new_prompt != old_prompt:
+                            data["system_prompt"] = new_prompt
+                            # 只把原始磁盘数据改后的内容写回，避免把环境变量覆盖的 Key/Base 落盘或清空 Key。
+                            try:
+                                write_text(cand, json.dumps(data, ensure_ascii=False, indent=2))
+                            except Exception:
+                                pass
                     return cls(data, path=cand)
                 except Exception as exc:
                     LOG.warning("配置文件 %s 解析失败(%s)，改用默认配置", cand, exc)

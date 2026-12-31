@@ -1,27 +1,32 @@
 """桌面技能库。生成草稿与安装分开，模型不能直接写技能目录。"""
 import os
-import queue
+from datetime import date
 import re
 import tempfile
-import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, font
 from pathlib import Path
 
 from . import ui_theme as ui
+from . import skill_transfer as transfer
 from .mdblocks import parse_markdown, plain_inline
 from .skills import parse_skill
+from .window_style import _apply_window_icon
 
 CREATOR = "skill-creator"
 
 
-def draft(llm, creator, request):
-    result = llm.chat([{"role": "system", "content": creator.body},
-                       {"role": "user", "content": request}])
-    text = result.content.strip()
+def reply_draft(content):
+    """只给完整的技能正文提供保存入口，兼容模型额外包的一层代码围栏。"""
+    text = content.strip()
     if text.startswith(chr(96) * 3) and text.endswith(chr(96) * 3):
         text = text.partition("\n")[2][:-3].strip()
-    validate(text)
+    if not text.startswith("---"):
+        return None
+    try:
+        validate(text)
+    except ValueError:
+        return None
     return text
 
 
@@ -155,6 +160,7 @@ class SkillPanel:
         options = [("打开目录", lambda: os.startfile(str(Path(item.path).parent)))]
         if self.personal(item):
             options.insert(0, ("编辑技能", lambda: self.editor(item)))
+            options.insert(1, ("导出技能", lambda: self.export_skills(item)))
             options.append(("移除技能", lambda: self.remove(item)))
         self.menu(parent, options)
 
@@ -180,9 +186,152 @@ class SkillPanel:
         self.sync()
         self.detail(self.lib._skills[name])
 
+    def transfer_dialog(self, items, importing=False):
+        win = tk.Toplevel(self.win)
+        win.withdraw()
+        win.title("导入预览" if importing else "导出技能")
+        win.transient(self.win)
+        _apply_window_icon(win)
+        win.configure(bg=ui.CARD, padx=20, pady=16)
+        title = "确认要导入的技能" if importing else "选择要备份的个人技能"
+        label(win, title, ui.SETTINGS_TITLE, ui.INK).pack(fill="x")
+        note = ("仅导入可信备份。勾选同名项将替换本机版本，旧个人版本自动归档。"
+                if importing else "保留正文、配套文件和启停状态。分享前请检查是否包含密码或私人资料。")
+        label(win, note).pack(fill="x", pady=(6, 12))
+        foot = row(win, "bottom", (12, 0))
+        info = label(foot, "", ui.FONT_SMALL_BOLD, ui.BLUE)
+        info.pack(side="left")
+        selected = []
+        choices = []
+        master = tk.IntVar(win, 1)
+
+        def update():
+            total = sum(v.get() for _, v in choices)
+            if importing:
+                added = sum(v.get() for item, v in choices if item.status == "新增")
+                info.configure(text=f"新增 {added}   替换 {total-added}   跳过 {len(items)-total}")
+            else:
+                master.set(1 if total == len(items) else 2 if total else 0)
+                info.configure(text=f"已选 {total} / {len(items)} 项")
+            state = "normal" if total else "disabled"
+            if accept.cget("state") != state:
+                accept.configure(state=state)
+
+        def confirm():
+            chosen = [item for item, v in choices if v.get()]
+            if importing and any(i.status != "新增" for i in chosen):
+                if not messagebox.askokcancel("替换同名技能", "确认替换勾选的同名技能并采用备份中的启停状态？", parent=win):
+                    return
+            selected.extend(chosen)
+            win.destroy()
+
+        accept = ui.settings_button(foot, "确认导入" if importing else "导出所选", confirm, True)
+        accept.pack(side="right")
+        ui.settings_button(foot, "取消", win.destroy).pack(side="right", padx=8)
+        if not importing:
+            def toggle_all():
+                for _, v in choices:
+                    v.set(master.get())
+                update()
+            ui.settings_check(win, "全选个人技能", master, toggle_all, bold=True).pack(fill="x")
+        else:
+            label(win, "同名项默认保留本机版本，相同项自动跳过。").pack(fill="x")
+        box = tk.Frame(win, bg=ui.CARD)
+        box.pack(fill="both", expand=True, pady=(8, 0))
+        canvas = tk.Canvas(box, bg=ui.CARD, width=1, height=1, highlightthickness=0)
+        canvas.pack(fill="both", expand=True)
+        scrolling(canvas)
+        rows = tk.Frame(canvas, bg=ui.CARD)
+        window = canvas.create_window(0, 0, anchor="nw", window=rows)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+        rows.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        def wheel(event):
+            if rows.winfo_height() > canvas.winfo_height():
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        win.bind("<MouseWheel>", wheel)
+        for item in items:
+            enabled = item.enabled if importing else item.name not in self.lib.disabled
+            external = item.external if importing else transfer.external_paths(item)
+            status = item.status if importing else ""
+            var = tk.BooleanVar(win, not importing or status == "新增")
+            choices.append((item, var))
+            tk.Frame(rows, height=1, bg=ui.LINE_SOFT).pack(fill="x")
+            line = row(rows, pady=6)
+            label(line, "已启用" if enabled else "已停用").pack(side="right", padx=6)
+            if importing:
+                label(line, "勾选替换 · " + status if "同名" in status else status,
+                      color=ui.BLUE if status == "新增" else ui.MUTED).pack(side="right", padx=8)
+            check = ui.settings_check(line, item.name, var, update)
+            check.pack(side="left", fill="x", expand=True)
+            check.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(50, e.width-36)))
+            if status == "相同跳过":
+                check.configure(state="disabled", cursor="arrow")
+            if external:
+                label(rows, "可能引用本机路径，换机后请检查。外部文件不会随包迁移。").pack(anchor="w", padx=24)
+        update()
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        width = min(win.winfo_screenwidth()-40, max(600, win.winfo_reqwidth()+16))
+        height = min(win.winfo_screenheight()-90, win.winfo_reqheight()+min(360, rows.winfo_reqheight()+12))
+        x = max(0, self.win.winfo_rootx() + (self.win.winfo_width()-width)//2)
+        y = max(0, self.win.winfo_rooty() + (self.win.winfo_height()-height)//2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        previous = self.win.grab_current()
+        win.deiconify()
+        win.grab_set()
+        win.wait_window()
+        if previous and previous.winfo_exists():
+            previous.grab_set()
+        return selected
+
+    def export_skills(self, item=None):
+        if self.lib.errors:
+            messagebox.showwarning("部分技能未加载", "\n".join(self.lib.errors[:5]), parent=self.win)
+        items = transfer.personal(self.lib)
+        if not items:
+            return messagebox.showinfo("导出技能", "还没有个人技能。内置技能由软件提供。", parent=self.win)
+        if item:
+            hint = "分享前请检查技能正文和配套文件中的密码、个人信息等内容。"
+            if transfer.external_paths(item):
+                hint += "\n可能引用本机路径，外部文件不会随包迁移。"
+            if not messagebox.askokcancel("导出技能", hint, parent=self.win):
+                return
+            chosen = [item]
+            entry = Path(item.path)
+            filename = entry.name if entry.parent == self.lib.user_dir else entry.parent.name + ".zip"
+        else:
+            chosen = self.transfer_dialog(items)
+            filename = f"MiniAgent-我的技能-{date.today()}.zip"
+        if not chosen:
+            return
+        ext = Path(filename).suffix
+        path = filedialog.asksaveasfilename(parent=self.win, title="保存技能", initialfile=filename,
+                                            defaultextension=ext, filetypes=[("技能文件", "*" + ext)])
+        if not path:
+            return
+        transfer.export(self.lib, [s.name for s in chosen], path, single=bool(item))
+        if messagebox.askyesno("导出完成", f"已导出 {len(chosen)} 个技能到\n{path}\n\n打开所在文件夹？", parent=self.win):
+            os.startfile(str(Path(path).parent))
+
+    def import_backup(self, path):
+        with transfer.preview(self.lib, path) as items:
+            chosen = self.transfer_dialog(items, importing=True)
+            if not chosen:
+                return
+            transfer.restore(self.lib, chosen)
+        self.mode = self.offset = 0
+        self.query.set("")
+        self.sync()
+        self.listing()
+        active = sum(i.enabled for i in chosen)
+        messagebox.showinfo("导入完成", f"已导入 {len(chosen)} 个技能，{active} 个已启用，"
+                            f"{len(chosen)-active} 个已停用。", parent=self.win)
+
     def import_file(self, directory):
         path = filedialog.askdirectory(parent=self.win) if directory else filedialog.askopenfilename(
             parent=self.win, filetypes=[("技能文件", "*.zip *.md *.markdown")])
+        if path and not directory and transfer.is_backup(path):
+            return self.import_backup(path)
         if path and messagebox.askyesno("导入并启用", "技能可以引导助手调用工具。请只导入可信来源。\n" + path, parent=self.win):
             def confirm(name, personal):
                 hint = "原个人版本将归档，可手动恢复。" if personal else "保留内置版本，优先使用新导入的个人版本。"
@@ -208,8 +357,8 @@ class SkillPanel:
         self.clear()
         top = row(self.frame)
         label(top, "技能管理", ui.SETTINGS_TITLE, ui.INK).pack(side="left")
-        ui.settings_button(top, "创建技能", self.editor, True).pack(side="right", padx=(6, 0))
-        ui.settings_button(top, "AI 创建", lambda: self.editor(ai=True)).pack(side="right", padx=(6, 0))
+        ui.settings_button(top, "创建技能", lambda: self.run(self.create_chat), True).pack(side="right", padx=(6, 0))
+        ui.settings_button(top, "导出", lambda: self.run(self.export_skills)).pack(side="right", padx=(6, 0))
         self.menu(top, [("导入文件", lambda: self.import_file(False)),
                         ("导入目录", lambda: self.import_file(True))], "导入 ▾")
         bar = row(self.frame, pady=(14, 12))
@@ -239,7 +388,7 @@ class SkillPanel:
             self.populate()
             if self.lib.errors:
                 messagebox.showwarning("部分技能未加载", "\n".join(self.lib.errors[:5]), parent=self.win)
-        self.menu(foot, [("刷新技能库", refresh)])
+        self.menu(foot, [("手动编写技能", self.editor), ("刷新技能库", refresh)])
         self.canvas = tk.Canvas(self.frame, bg=ui.CARD, highlightthickness=0, height=1)
         self.canvas.pack(fill="both", expand=True)
         scrolling(self.canvas)
@@ -394,137 +543,59 @@ class SkillPanel:
             view.yview_moveto(0)
         display("示例")
 
-    def editor(self, item=None, ai=False):
-        original = Path(item.path).read_text("utf-8-sig") if item else "---\nname: \ndescription: \n---\n\n"
+    def create_chat(self):
+        app = self.app
+        if app.busy:
+            return messagebox.showinfo("创建技能", "请等待当前任务结束。", parent=self.win)
+        if CREATOR not in self.lib._skills:
+            return messagebox.showwarning("创建技能", "未找到技能创建助手，请检查内置技能或在下方更多菜单中手动编写。", parent=self.win)
+        if app.attachments or app.doc_attachments:
+            if not messagebox.askokcancel("创建技能", "新建对话会清除当前未发送的附件，文字草稿会保留。继续吗？", parent=self.win):
+                return
+        if not self.lib.get(CREATOR):
+            if not messagebox.askyesno("创建技能", "技能创建助手已停用，要启用并新建对话吗？", parent=self.win):
+                return
+            self.lib.toggle(CREATOR)
+            self.sync()
+        # 新会话创建失败时，不碰原会话的草稿和技能。
+        previous = app.current_sid
+        app.new_chat()
+        if not app.current_sid or app.current_sid == previous:
+            return
+        self.win._close()
+        app.plan_mode.set(False)
+        app.slash_menu.choose(CREATOR, toggle=False)
+        app.input.insert("1.0", "请帮我创建一个可以反复使用的技能，我想让它帮我")
+        app.input.mark_set("insert", "end-1c")
+        app._focus_input()
+
+    def editor(self, item=None, draft=None):
+        original = Path(item.path).read_text("utf-8-sig") if item else draft or "---\nname: \ndescription: \n---\n\n"
         self.clear()
         top = row(self.frame)
         def back():
             if not self.dirty():
                 self.detail(item) if item else self.listing()
         ui.flat_button(top, "← 返回", back, fg=ui.BLUE).pack(side="left", padx=(0, 8))
-        label(top, "编辑技能" if item else "创建技能", ui.SETTINGS_TITLE, ui.INK).pack(side="left")
+        label(top, "编辑技能" if item else "保存为技能", ui.SETTINGS_TITLE, ui.INK).pack(side="left")
         actions = row(self.frame, "bottom")
-        modes = row(self.frame, pady=(10, 6))
-        request_area = tk.Frame(self.frame, bg=ui.CARD)
-        label(request_area, "你想让助手帮你重复做什么？", ui.FONT_BOLD, ui.INK).pack(anchor="w", pady=(8, 0))
-        label(request_area, "说说你会提供什么材料、希望怎么处理，以及结果要用什么格式。").pack(anchor="w", pady=(4, 2))
-        request = text_box(request_area, 6)
-        examples = tk.Frame(request_area, bg=ui.CARD)
-        label(examples, "试试这些示例").pack(side="left", padx=(0, 10))
-        def fill(value):
-            if request.get("1.0", "end").strip() and not messagebox.askyesno(
-                    "使用示例", "用这条示例替换已填写的需求？", parent=self.win):
-                return
-            request.delete("1.0", "end")
-            request.insert("1.0", value)
-            request.focus_set()
-        for title, sample in (("整理周报", "根据我提供的工作记录，按项目整理本周进展、遇到的问题和下周计划。没有提到的内容留空。"),
-                              ("核对表格", "检查 Excel 表格中重复的订单号和缺失的金额，列出行号和问题，不改动原文件。"),
-                              ("会议纪要", "把会议记录整理为简短的结论和待办表格，列出负责人、截止时间。没有明确的信息标为待确认。")):
-            ui.flat_button(examples, title, lambda value=sample: fill(value), bg=ui.FIELD_BG,
-                           hover_bg=ui.BLUE_BG, fg=ui.BLUE).pack(side="left", padx=3)
-        generate_bar = tk.Frame(request_area, bg=ui.CARD)
-        summary = label(self.frame, "")
-        summary.configure(wraplength=530)
-        draft_area = tk.Frame(self.frame, bg=ui.CARD)
-        body = text_box(draft_area, 3, True)
+        hint = "请核对技能名称、用途和执行步骤，确认后再启用。" if draft else "名称使用小写英文、数字和连字符。description 填写用途，分隔线下填写执行步骤。"
+        label(self.frame, hint).pack(anchor="w", pady=(12, 0))
+        body = text_box(self.frame, 3, True)
         body.insert("1.0", original)
         body.edit_reset()
-        running = False
-        generated = False
+        body.focus_set()
+
         def source():
             return body.get("1.0", "end-1c")
-        def dirty():
-            if running or source() != original or request.get("1.0", "end").strip():
-                return not messagebox.askyesno("放弃草稿", "尚未保存，确定放弃这份草稿？", parent=self.win)
-            return False
-        self.dirty = dirty
+
+        self.dirty = lambda: source() != original and not messagebox.askyesno(
+            "放弃草稿", "尚未保存，确定放弃这份草稿？", parent=self.win)
 
         def commit():
             if item and Path(item.path).read_text("utf-8-sig") != original:
                 raise ValueError("文件已在外部修改，请返回后重新打开。")
             self.installed(save(self.lib, source().strip(), item))
 
-        def generate():
-            nonlocal running
-            creator = self.lib.get(CREATOR)
-            prompt = request.get("1.0", "end").strip()
-            if not creator or not prompt:
-                return messagebox.showinfo("创建技能", "请启用技能创建助手并填写需求。", parent=self.win)
-            if not messagebox.askyesno("生成草稿", "需求和当前草稿将发给已配置的模型，可能产生费用。生成后会替换草稿，保存后才会启用。", parent=self.win):
-                return
-            prompt += "\n当前草稿\n" + source()
-            results = queue.Queue()
-            llm = self.app.rt.agent.llm
-            def worker():
-                try:
-                    results.put(draft(llm, creator, prompt))
-                except Exception as exc:
-                    results.put(exc)
-            def poll():
-                nonlocal running, generated
-                if results.empty():
-                    top.after(100, poll)
-                    return
-                result = results.get()
-                running = False
-                request.config(state="normal")
-                body.config(state="normal")
-                if isinstance(result, Exception):
-                    switch(True)
-                    return messagebox.showerror("生成失败", str(result), parent=self.win)
-                generated = True
-                body.delete("1.0", "end")
-                body.insert("1.0", result)
-                body.generated = result
-                switch(True)
-            running = True
-            switch(True)
-            request.config(state="disabled")
-            body.config(state="disabled")
-            threading.Thread(target=worker, daemon=True).start()
-            top.after(100, poll)
-
-        def switch(use_ai):
-            for container in (actions, modes, generate_bar):
-                for child in container.winfo_children():
-                    child.destroy()
-            for child in (request_area, summary, draft_area):
-                child.pack_forget()
-            for title, flag in (("AI 帮我创建", True), ("手动编写", False)):
-                btn = ui.flat_button(modes, title, lambda f=flag: switch(f),
-                                     bg=ui.BLUE_BG if flag == use_ai else ui.CARD,
-                                     fg=ui.BLUE if flag == use_ai else ui.MUTED)
-                btn.pack(side="left")
-                if running:
-                    btn.config(state="disabled")
-            if use_ai:
-                request_area.pack(fill="x")
-                request.focus_set()
-                examples.pack_forget()
-                generate_bar.pack_forget()
-                request.configure(height=3 if generated else 6)
-                if not running and not generated:
-                    examples.pack(fill="x")
-                generate_bar.pack(fill="x", pady=(12, 6))
-                if running:
-                    label(generate_bar, "正在生成草稿…").pack(side="right")
-                    return
-                label(generate_bar, "草稿由当前模型生成，确认保存后才会生效。").pack(side="left")
-                ui.settings_button(generate_bar, "重新生成" if generated else "生成草稿", generate,
-                                   not generated).pack(side="right")
-                if not generated:
-                    return
-                skill = parse_skill(source(), "SKILL.md") if source() == body.generated else None
-                summary.config(text=("技能名称   %s\n技能简介   %s" % (skill.name, skill.description[:110])
-                                     if skill else "已手动修改草稿，请在手动编写中检查。"))
-                summary.pack(anchor="w", pady=8)
-                ui.flat_button(actions, "查看并编辑指令", lambda: switch(False), fg=ui.BLUE).pack(side="left")
-            else:
-                summary.config(text="名称使用小写英文、数字和连字符。description 填写用途，分隔线下填写执行步骤。")
-                summary.pack(anchor="w")
-                draft_area.pack(fill="both", expand=True)
-                body.focus_set()
-            ui.settings_button(actions, "保存修改" if item else "保存并启用",
-                               lambda: self.run(commit), True).pack(side="right")
-        switch(ai)
+        ui.settings_button(actions, "保存修改" if item else "保存并启用",
+                           lambda: self.run(commit), True).pack(side="right")

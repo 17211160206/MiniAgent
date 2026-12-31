@@ -67,7 +67,8 @@ import re
 
 from miniagent.config import Config, home_dir as _home_dir
 from miniagent.onboarding import check_setup, friendly_tool, humanize_error
-from miniagent.composer_menus import ModelMenu, PlusMenu, EFFORT_CHOICES, _provider_label
+from miniagent.composer_menus import (ModelMenu, PlusMenu, EFFORT_CHOICES,
+                                      effective_effort_code, effort_choices_for_model, _provider_label)
 from miniagent.desktop_dialogs import AskUserDialog, ConfirmDialog, CONFIRM_TIMEOUT
 from miniagent.desktop_settings import SetupWizard
 from miniagent.window_style import (_apply_window_icon, _apply_caption_style,
@@ -177,7 +178,7 @@ def _setup_ttk_style(root: Any) -> None:
                     bordercolor=LINE, relief="flat", font=FONT_SMALL_BOLD)
 # 权限确认模式（参考 Kimi Code）：每次询问 / 必要时询问 / 完全自动
 PERMISSION_MODES = [("每次询问", "ask"), ("必要时询问", "auto"), ("完全自动", "never")]
-_READ_ONLY_TOOLS = ("read_file", "list_dir", "search_files", "grep_text", "get_time", "recall", "ask_user_question")
+_READ_ONLY_TOOLS = ("read_file", "list_dir", "search_files", "grep_text", "get_symbols", "get_time", "recall", "ask_user_question")
 _DANGEROUS_COMMAND_PATTERNS = [
     r"\brm\s+-[a-z]*[rf]", r"\bdel\s+/", r"\brd\s+/s\b", r"\brmdir\s+/s\b",
     r"\bformat\b", r"\bdiskpart\b", r"\breg\s+(add|delete|import)\b",
@@ -465,6 +466,36 @@ def _brief(text: Any, limit: int = 150) -> str:
 
 
 # ── 主窗口 ──────────────────────────────────────────────────
+def _history_answer(row):
+    """旧版会把正文里的 JSON 示例转成带本地生成 ID 的调用。仅在展示时还原正文。"""
+    parts = []
+    final = row["content"]
+    for msg in row.get("protocol") or []:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        body = msg.get("content")
+        calls = msg.get("tool_calls")
+        if not isinstance(body, str) or "```json" not in body or not isinstance(calls, list) or not calls:
+            continue
+        # 只恢复夹在说明文字中的示例，独立的旧协议调用仍留在过程区。
+        pattern = r"```json\s*(.*?)\s*```"
+        if not re.sub(pattern, "", body, flags=re.S).strip():
+            continue
+        examples = []
+        for block in re.findall(pattern, body, re.S):
+            try:
+                example = json.loads(block)
+            except ValueError:
+                continue
+            if isinstance(example, dict):
+                examples.append(example.get("tool"))
+        if all(isinstance(call, dict) and re.fullmatch(r"call_\d+", str(call.get("id")))
+               and isinstance(call.get("function"), dict) and call["function"].get("name")
+               and call["function"]["name"] in examples for call in calls) and body.strip() not in final:
+            parts.append(body.strip())
+    return "\n\n".join(parts + [final])
+
+
 class DesktopApp(object):
     def __init__(self, root: Any, rt: Runtime, base_dir: str, frozen: bool):
         self.root = root
@@ -510,7 +541,8 @@ class DesktopApp(object):
         self._tool_cards: List[Dict[str, Any]] = []
         self.task_mid = None
         self.task_outcome = ""
-        self.task_window = None
+        self.change_buttons = {}
+        self.latest_change_mid = None
         self._tool_wraps: List[Any] = []
         self._full_title = "新的对话"
         self._top_width = 0
@@ -616,9 +648,9 @@ class DesktopApp(object):
         for w in (new_wrap, new_key):
             w.bind("<Button-1>", lambda event: self.new_chat())
         _Tooltip(new_btn, "在当前项目新建会话（Ctrl+N）")
-        ui_theme.flat_button(actions, "任务中心", self.open_tasks, bg=SIDE_CARD,
+        ui_theme.flat_button(actions, "定时任务", self.scheduler.open, bg=SIDE_CARD,
                              fg=SIDE_DIM, hover_bg=SIDE_HOVER, border=SIDE_LINE,
-                             font=FONT_SMALL, padx=10, pady=5,
+                             font=FONT_SMALL, padx=10, pady=5, anchor="w",
                              icon=ui_theme.icon_image("list", SIDE_DIM, 14)).pack(
                                  fill="x", pady=(0, 8))
 
@@ -634,7 +666,7 @@ class DesktopApp(object):
                          relief="flat", bd=0, highlightthickness=0,
                          bg=SIDE_CARD, fg=SIDE_INK, insertbackground=SIDE_ACCENT, insertwidth=1)
         field.pack(side="left", fill="x", expand=True, padx=(7, 0))
-        ph_lbl = tk.Label(field, text="搜索会话", font=FONT_SMALL, bg=SIDE_CARD,
+        ph_lbl = tk.Label(field, text="搜索会话或提问", font=FONT_SMALL, bg=SIDE_CARD,
                           fg=SIDE_FAINT, bd=0)
 
         focused = False
@@ -759,13 +791,13 @@ class DesktopApp(object):
         self.balance_label = tk.Label(foot, textvariable=self.balance_var, font=FONT_SMALL,
                                       bg=SIDE_BG, fg=SIDE_DIM, anchor="w", cursor="hand2",
                                       padx=2, pady=1)
-        self.balance_label.pack(fill="x", anchor="w")
         self.balance_label.bind("<Button-1>", lambda event: self.refresh_balance(manual=True))
         self.balance_label.bind("<Enter>", lambda event: self.balance_label.configure(fg=SIDE_INK))
         self.balance_label.bind("<Leave>", lambda event: self.balance_label.configure(fg=SIDE_DIM))
         _Tooltip(self.balance_label, "点击刷新账户余额")
 
-        status_row = tk.Frame(foot, bg=SIDE_BG)
+        self.status_row = tk.Frame(foot, bg=SIDE_BG)
+        status_row = self.status_row
         status_row.pack(fill="x", anchor="w", pady=(1, 0))
         tk.Label(status_row, text="●", font=("Microsoft YaHei UI", 7),
                  bg=SIDE_BG, fg=GREEN).pack(side="left", padx=(3, 6), anchor="n", pady=(2, 0))
@@ -986,10 +1018,6 @@ class DesktopApp(object):
         self.live_label = tk.Label(self.live_bar, bg=BLUE_BG, fg=BLUE, font=FONT_SMALL,
                                    width=1, anchor="w", padx=10, pady=6)
         self.live_label.pack(side="left", fill="x", expand=True)
-        self.inject_btn = ui_theme.flat_button(self.live_bar, "补充要求 ↵", self.send,
-                                               bg=BLUE_BG, fg=BLUE, hover_bg=CARD,
-                                               font=FONT_BOLD, padx=10, pady=4)
-        _Tooltip(self.inject_btn, "输入文字再按 Enter。当前操作结束后，先看补充要求再继续。")
         self.progress_panel = tk.Frame(middle, bg=FIELD_BG, highlightthickness=1, highlightbackground=LINE)
         self.progress_head = tk.Button(
             self.progress_panel, command=self._toggle_progress, anchor="w",
@@ -1011,7 +1039,6 @@ class DesktopApp(object):
         self.text.bind("<Control-C>", self._copy_selection)
         self.text.bind("<Control-a>", self._select_all)
         self.text.bind("<Control-A>", self._select_all)
-        self._build_text_menu()
         self.history_bar = tk.Frame(middle, bg=BG)
         self.history_bar.grid(row=1, column=0, sticky="ew")
         def nav(text, callback, side="left"):
@@ -1098,8 +1125,10 @@ class DesktopApp(object):
         self._md_link = "#A99BFF" if dark else "#5B4BDB"
         self._md_hover = "#D2CAFF" if dark else "#3926AE"
         t.tag_config("agent", foreground="#E6EAF2" if dark else "#1F2430", background=AGENT_BUBBLE,
-                     font=("Microsoft YaHei UI", 11), lmargin1=20, lmargin2=20, rmargin=28,
-                     spacing1=3, spacing2=5, spacing3=8)
+                     font=("Microsoft YaHei UI", 11), lmargin1=20, lmargin2=20,
+                     rmargin=self._reply_margin(t.winfo_width()),
+                     spacing1=5, spacing2=7, spacing3=9)
+        t.tag_config("table_block", lmargin1=20, lmargin2=20, rmargin=0, spacing1=7, spacing3=10)
         t.tag_config("heading", font=FONT_TITLE, spacing1=12, spacing3=6)
         t.tag_config("strong", font=FONT_BOLD)
         t.tag_config("code", background=BLUE_BG, foreground=BLUE,
@@ -1259,7 +1288,7 @@ class DesktopApp(object):
                            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
                            bg=SIDE_BG, fg=SIDE_DIM,
                            activebackground=SIDE_ACTIVE, activeforeground=SIDE_INK,
-                           command=lambda s=sid: self._load_session(s))
+                           command=lambda: self._select_session(item))
         select.pack(side="left", fill="x", expand=True)
         select.bind("<Double-Button-1>", lambda e, s=sid: (self._rename_session_prompt(s), "break")[1], add="+")
         time_lbl = tk.Label(right, text="", font=("Microsoft YaHei UI", 8), bg=SIDE_BG, fg=SIDE_FAINT)
@@ -1485,32 +1514,18 @@ class DesktopApp(object):
             self._sidebar_mode = "grouped"
             self._new_chat_in_project_ws(path)
 
-    def _menu(self) -> Any:
-        return tk.Menu(self.root, tearoff=0, bg=CARD, fg=INK,
-                       activebackground=BLUE_BG, activeforeground=BLUE,
-                       disabledforeground=FAINT, selectcolor=BLUE,
-                       font=FONT_SMALL, relief="solid", bd=1)
-
     def _show_view_menu(self, widget: Any) -> None:
-        menu = self._menu()
         grouped = self._sidebar_mode == "grouped"
-        menu.add_command(label=("✓  " if grouped else "    ") + "按项目分组",
-                         command=lambda: self._set_sidebar_mode("grouped"))
-        menu.add_command(label=("    " if grouped else "✓  ") + "平铺列表",
-                         command=lambda: self._set_sidebar_mode("flat"))
-        menu.add_separator()
-        menu.add_separator()
-        menu.add_command(label=("✓  " if self._show_archived else "    ") + "已归档会话",
-                         command=self._toggle_archived_view)
-        menu.add_command(label="全部展开", command=lambda: self._collapse_all(False))
-        menu.add_command(label="全部折叠", command=lambda: self._collapse_all(True))
-        try:
-            menu.post(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height() + 2)
-        finally:
-            try:
-                menu.grab_release()
-            except Exception:
-                pass
+        items = [
+            ("check" if grouped else None, "按项目分组", "", lambda: self._set_sidebar_mode("grouped")),
+            (None if grouped else "check", "平铺列表", "", lambda: self._set_sidebar_mode("flat")),
+            "sep",
+            ("check" if self._show_archived else None, "已归档会话", "", self._toggle_archived_view),
+            ("list", "全部展开", "", lambda: self._collapse_all(False)),
+            ("list", "全部折叠", "", lambda: self._collapse_all(True)),
+        ]
+        ui_theme.ActionMenu(widget, items).open(
+            widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height() + 6, min_width=162)
 
     def _set_sidebar_mode(self, mode: str) -> None:
         self._sidebar_mode = mode if mode in ("grouped", "flat") else "grouped"
@@ -1537,34 +1552,37 @@ class DesktopApp(object):
             return
         path = g["path"]
         pinned = bool(g.get("pinned"))
-        menu = self._menu()
-        menu.add_command(label="在此项目新建会话",
-                         command=lambda: self._new_chat_in_project_ws(path))
-        menu.add_command(label="在资源管理器中打开", command=lambda: self._open_folder(path))
-        menu.add_command(label="复制路径", command=lambda: self._copy_text(path))
-        menu.add_command(label="重命名项目（显示名）",
-                         command=lambda: self._rename_project_prompt(key))
-        menu.add_command(label="取消置顶" if pinned else "置顶项目",
-                         command=lambda: (db.set_workspace_pinned(path, not pinned),
-                                          self._refresh_sessions()))
-        menu.add_separator()
-        menu.add_command(label="从列表移除项目…", command=lambda: self._remove_project(key))
-        self._menu_open_key = key
         frame = self._project_items.get(key)
+        owner = anchor_widget or frame or self.root
+        if x is None or y is None:
+            x = owner.winfo_rootx() + max(0, owner.winfo_width() - 200)
+            y = owner.winfo_rooty() + owner.winfo_height() + 6
+
+        def toggle_pin():
+            db.set_workspace_pinned(path, not pinned)
+            self._refresh_sessions()
+
+        items = [
+            (None, "在此项目新建会话", "", lambda: self._new_chat_in_project_ws(path)),
+            (None, "在资源管理器中打开", "", lambda: self._open_folder(path)),
+            (None, "复制路径", "", lambda: self._copy_text(path)),
+            (None, "重命名项目（显示名）", "", lambda: self._rename_project_prompt(key)),
+            (None, "取消置顶" if pinned else "置顶项目", "", toggle_pin),
+            "sep",
+            (None, "从列表移除项目…", "", lambda: self._remove_project(key)),
+        ]
+        menu = ui_theme.ActionMenu(owner, items)
+        menu.open(int(x), int(y), min_width=200)
         if frame is not None:
+            self._menu_open_key = key
             self._set_project_hover(frame, True)
-        try:
-            if x is None or y is None:
-                w = anchor_widget or frame
-                if w is None:
-                    return
-                x = w.winfo_rootx() + max(0, w.winfo_width() - 160)
-                y = w.winfo_rooty() + w.winfo_height()
-            menu.post(int(x), int(y))
-        finally:
-            self._menu_open_key = None
-            if frame is not None:
-                self._set_project_hover(frame, False)
+
+            def clear_hover(event):
+                if event.widget is popup:
+                    self._menu_open_key = None
+                    self._check_project_leave(frame)
+            popup = menu.pop
+            popup.bind("<Destroy>", clear_hover, add="+")
 
     def _open_folder(self, path: str) -> None:
         if not os.path.isdir(path):
@@ -1615,7 +1633,7 @@ class DesktopApp(object):
             APP_TITLE,
             "项目「%s」下有 %d 条历史会话。\n\n"
             "点「是」：移除项目，暂停该项目的自动执行，并删除历史会话（不可恢复）\n"
-            "点「否」：只从列表隐藏项目，保留历史会话（搜索标题仍能找到）\n"
+            "点「否」：只从列表隐藏项目，保留历史会话（搜索标题或提问仍能找到）\n"
             "点「取消」：不操作\n\n"
             "磁盘上的文件夹本身不会被删除。" % (name, count),
             parent=self.root)
@@ -1650,25 +1668,20 @@ class DesktopApp(object):
         entry = self._session_items[sid]
         item = entry[0]
         more = item.more
-        menu = self._menu()
-        cur = db.get_session(sid) or {}
-        menu.add_command(label="重命名", command=lambda s=sid: self._rename_session_prompt(s))
-        if cur.get("archived"):
-            menu.add_command(label="取消归档", command=lambda s=sid: self._unarchive_session(s))
-        else:
-            menu.add_command(label="归档", command=lambda s=sid: self._archive_session(s))
-        menu.add_command(label="删除", command=lambda s=sid: self._delete_session(s))
-        try:
-            if x is None or y is None:
-                x = more.winfo_rootx()
-                y = more.winfo_rooty() + more.winfo_height() + 2
-            menu.post(int(x), int(y))
-        finally:
-            try:
-                menu.grab_release()
-            except Exception:
-                pass
-            self._check_session_leave(item)
+        archived = (db.get_session(sid) or {}).get("archived")
+        archive = self._unarchive_session if archived else self._archive_session
+        items = [
+            (None, "重命名", "", lambda: self._rename_session_prompt(sid)),
+            (None, "复制 sessionId", "", lambda: self._copy_text(sid)),
+            (None, "取消归档" if archived else "归档", "", lambda: archive(sid)),
+            "sep",
+            (None, "删除", "", lambda: self._delete_session(sid)),
+        ]
+        if x is None or y is None:
+            x = more.winfo_rootx()
+            y = more.winfo_rooty() + more.winfo_height() + 6
+        ui_theme.ActionMenu(item, items).open(int(x), int(y), min_width=148)
+        self._check_session_leave(item)
 
     def _archive_session(self, sid: str) -> None:
         if self.busy and sid == self.current_sid:
@@ -1706,7 +1719,6 @@ class DesktopApp(object):
             self._refresh_sessions()
 
     def _refresh_sessions(self) -> None:
-        self._refresh_tasks()
         if not hasattr(self, "_sess_inner"):
             return
         query = self.session_filter.get().strip()
@@ -1840,15 +1852,11 @@ class DesktopApp(object):
                     self._session_items[sid] = self._session_row(sid)
                 item, select, more = self._session_items[sid]
                 item._full_title_text = s["title"] or "新的对话"
-                if archived_view:
-                    if item.time_lbl.cget("text") != "已归档":
-                        item.time_lbl.configure(text="已归档")
-                    select.configure(command=lambda s=sid: self._unarchive_session(s, open_after=True))
-                else:
-                    rel = _rel_time(s.get("chat_ts") or s.get("updated_at"))
-                    if item.time_lbl.cget("text") != rel:
-                        item.time_lbl.configure(text=rel)
-                    select.configure(command=lambda s=sid: self._load_session(s))
+                item.match_id = s.get("match_id")
+                item.archived = archived_view
+                item.last_status = s.get("last_status")
+                item.relative_time = _rel_time(s.get("chat_ts") or s.get("updated_at"))
+                self._session_badge(item)
                 self._set_session_hover(item, getattr(item, "_hover", False))
                 self._fit_session_title(item)
                 place_row(item, i, (20, 8) if self._sidebar_mode == "grouped" else (8, 8), 1.5)
@@ -1988,6 +1996,7 @@ class DesktopApp(object):
             mem = self.rt.memory
             self.last_usage = None
             mem.track_context = True
+            mem.file_session = sid
             mem.summary = ""
             mem._messages = []
             mem.sqlite_only = True
@@ -2130,6 +2139,7 @@ class DesktopApp(object):
             self._show_page(0)
         self.follow_output = True
         self.jump_latest.place_forget()
+        self.text.see("end")
         self.text.yview_moveto(1.0)
         self._queue_bottom()
 
@@ -2143,7 +2153,10 @@ class DesktopApp(object):
         if page and not rows:
             return
         more = len(rows) > size
+        # 页首回复的提问可能在上一页，仍按原提问 ID 找备份。
+        previous = rows[0] if more else None
         rows = rows[-size:]
+        cards = db.page_compactions(self.current_sid, rows)
         self.page_index, self.page_count = page, len(rows)
         self.older.configure(state="normal" if more else "disabled")
         self.newer.configure(state="normal" if page else "disabled")
@@ -2152,30 +2165,194 @@ class DesktopApp(object):
         else:
             self.history_bar.grid_remove()
         if not page:
-            self.last_reply = next((m["content"] for m in reversed(rows) if m["role"] == "assistant"), "")
+            self.last_reply = next((_history_answer(m) for m in reversed(rows) if m["role"] == "assistant"), "")
         self.rendering_page = True
         try:
             self._clear_view()
             if not rows:
                 self._build_welcome()
             for index, row in enumerate(rows):
-                if target == offset + len(rows) - index - 1:
+                matched = target == offset + len(rows) - index - 1
+                if matched:
                     anchor = self.text.index("end-1c")
                 if row["role"] == "user":
+                    start = len(self._user_bubbles)
                     self._append_user(row["content"], row.get("skills"))
+                    if matched and len(self._user_bubbles) > start:
+                        # 只高亮本次定位的气泡，纯附件消息没有文字气泡。
+                        view = self._user_bubbles[-1]["view"]
+                        query = self.session_filter.get().strip()
+                        view.tag_configure("match", background=AMBER_BG, foreground=AMBER)
+                        view.tag_raise("sel")
+                        count = tk.IntVar()
+                        hit = view.search(query, "1.0", stopindex="end", nocase=True, exact=True, count=count)
+                        if hit:
+                            view.tag_add("match", hit, "%s + %dc" % (hit, count.get()))
                 elif row["role"] == "assistant":
                     for note in row.get("supplements", []):
                         self._append_user_text("中途补充 · " + note)
+                    self._render_history_process(row)
                     self._insert_agent_label()
-                    self._rich_answer(row["content"])
+                    self._rich_answer(_history_answer(row))
                     if not page and index == len(rows) - 1 and row.get("resume_available"):
                         self._resume_button()
+                    if previous and previous["role"] == "user":
+                        self._show_changes(previous)
+                if row["role"] == "user" and (index + 1 == len(rows) or rows[index + 1]["role"] != "assistant"):
+                    self._show_changes(row)
+                for record in cards.get(row["id"], ()):
+                    from miniagent import context_panel
+                    context_panel.compact_card(self, record)
+                previous = row
         finally:
             self.rendering_page = False
         if target is not None and offset <= target < offset + len(rows):
             self.text.yview(anchor)
         else:
             self.text.see("1.0" if page else "end")
+
+    def _render_history_process(self, row: Dict[str, Any]) -> None:
+        """只读回放一轮的中间过程（默认折叠）；完整工具输出在点开时才写入文本框，避免历史页卡顿。"""
+        protocol = row.get("protocol")
+        if not isinstance(protocol, list) or not protocol:
+            return
+        msgs = [m for m in protocol if isinstance(m, dict)]
+        results = {}
+        for m in msgs:
+            if m.get("role") == "tool":
+                cid = str(m.get("tool_call_id") or "")
+                if cid:
+                    results[cid] = m
+        # 最后一条无工具调用的 assistant 就是最终结论，正文在折叠区外单独渲染，避免重复显示。
+        final_idx = -1
+        for idx in range(len(msgs) - 1, -1, -1):
+            if msgs[idx].get("role") == "assistant" and not msgs[idx].get("tool_calls"):
+                final_idx = idx
+                break
+        tool_count = sum(
+            len(m.get("tool_calls")) if isinstance(m.get("tool_calls"), list) else 0
+            for m in msgs if m.get("role") == "assistant")
+        thought_count = sum(
+            1 for m in msgs
+            if m.get("role") == "assistant" and str(m.get("reasoning_content") or "").strip())
+        if not tool_count and not thought_count:
+            return
+        seq = getattr(self, "_hp_seq", 0) + 1
+        self._hp_seq = seq
+        t = self.text
+        t.tag_configure("hp_tool", font=FONT_SMALL_BOLD, foreground=INK,
+                        lmargin1=24, lmargin2=24, spacing1=6, spacing3=1)
+        t.tag_configure("hp_args", font=("Consolas", 9), foreground=MUTED,
+                        lmargin1=40, lmargin2=40, rmargin=52)
+        t.tag_configure("hp_out", font=("Microsoft YaHei UI", 9), foreground=MUTED,
+                        lmargin1=40, lmargin2=40, rmargin=52, spacing3=2)
+        t.tag_configure("hp_link", font=FONT_SMALL, foreground=BLUE,
+                        lmargin1=40, lmargin2=40, spacing3=4)
+        body_tag = "hp_body_%d" % seq
+        parts = []
+        if tool_count:
+            parts.append("%d 次工具调用" % tool_count)
+        if thought_count:
+            parts.append("%d 段思考" % thought_count)
+        summary = "执行过程  ·  " + "  ·  ".join(parts)
+        t.tag_configure(body_tag, elide=True)
+
+        def toggle() -> None:
+            collapse = t.tag_cget(body_tag, "elide") != "1"
+            t.tag_configure(body_tag, elide=True if collapse else False)
+            button.configure(text=("▸  " if collapse else "▾  ") + summary)
+
+        button = ui_theme.flat_button(t, "▸  " + summary, toggle, bg=BG, fg=MUTED,
+                                      hover_bg=BLUE_BG, font=FONT_SMALL, padx=9, pady=4)
+        state = t.cget("state")
+        t.configure(state="normal")
+        t.window_create("end", window=button)
+        t.insert("end", "\n", "hint")
+        counter = [0]
+        matched = set()
+
+        def add_output(output: str) -> None:
+            text = output.strip() or "（无输出）"
+            short = text[:240] + (" …" if len(text) > 240 else "")
+            t.insert("end", "↳ " + short + "\n", ("hp_out", body_tag))
+            if len(text) <= 240:
+                return
+            counter[0] += 1
+            full_tag = "hp_full_%d_%d" % (seq, counter[0])
+            t.tag_configure(full_tag, elide=True)
+            holder = {"inserted": False}
+            link_tag = "hp_link_%d_%d" % (seq, counter[0])
+
+            def toggle_full(*args: Any) -> str:
+                expanding = t.tag_cget(full_tag, "elide") == "1"
+                t.tag_configure(full_tag, elide=False if expanding else True)
+                s = t.cget("state")
+                t.configure(state="normal")
+                if expanding and not holder["inserted"]:
+                    t.insert(full_tag + ".first", text + "\n",
+                             ("hp_out", body_tag, full_tag))
+                    holder["inserted"] = True
+                label = ("－ 收起完整结果" if expanding
+                         else "＋ 查看完整结果（%d 字）" % len(text))
+                pos = t.index(link_tag + ".first")
+                t.delete(pos, pos + " lineend")
+                t.insert(pos, label, (body_tag, "hp_link", link_tag))
+                t.configure(state=s)
+                return "break"
+
+            t.insert("end", "＋ 查看完整结果（%d 字）\n" % len(text),
+                     (body_tag, "hp_link", link_tag))
+            t.tag_bind(link_tag, "<Button-1>", toggle_full)
+            self._hp_actions = getattr(self, "_hp_actions", {})
+            self._hp_actions[link_tag] = toggle_full
+            t.tag_bind(link_tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
+            t.tag_bind(link_tag, "<Leave>", lambda e: t.configure(cursor="xterm"))
+            t.insert("end", "\n", (body_tag, full_tag))
+
+        try:
+            for idx, m in enumerate(msgs):
+                if m.get("role") != "assistant":
+                    continue
+                thought = str(m.get("reasoning_content") or "").strip()
+                if thought:
+                    put_thought = thought[:8000] + ("\n…（思考过长，已截断）" if len(thought) > 8000 else "")
+                    t.insert("end", put_thought + "\n", ("agent", "think", body_tag))
+                middle = str(m.get("content") or "").strip()
+                if middle and idx != final_idx:
+                    t.insert("end", middle + "\n", ("agent", body_tag))
+                calls = m.get("tool_calls") if isinstance(m.get("tool_calls"), list) else []
+                for c in calls:
+                    if not isinstance(c, dict):
+                        continue
+                    fn = c.get("function") if isinstance(c.get("function"), dict) else {}
+                    name = str(fn.get("name") or c.get("name") or "工具")
+                    raw_args = fn.get("arguments", "{}")
+                    args = raw_args
+                    if isinstance(raw_args, str):
+                        try:
+                            args = json.loads(raw_args)
+                        except Exception:
+                            args = raw_args
+                    title = _brief(self._tool_title(name, args), 60)
+                    t.insert("end", "✓ " + title + "\n", ("hp_tool", body_tag))
+                    preview = self._tool_preview(name, args)
+                    if preview:
+                        if len(preview) > 260:
+                            preview = preview[:260] + " …"
+                        t.insert("end", preview + "\n", ("hp_args", body_tag))
+                    cid = str(c.get("id") or "")
+                    tmsg = results.get(cid)
+                    if tmsg is not None:
+                        matched.add(id(tmsg))
+                        add_output(str(tmsg.get("content") or ""))
+            for m in msgs:
+                if m.get("role") == "tool" and id(m) not in matched:
+                    name = str(m.get("name") or "工具")
+                    t.insert("end", "✓ " + name + "\n", ("hp_tool", body_tag))
+                    add_output(str(m.get("content") or ""))
+            t.insert("end", "\n", body_tag)
+        finally:
+            t.configure(state=state)
 
     def choose_workspace(self) -> None:
         if self.busy:
@@ -2337,7 +2514,25 @@ class DesktopApp(object):
         if paths:
             self._attach_images(list(paths))
 
+    def _confirm_image_input(self) -> bool:
+        """模型明确标记不支持图片时先确认；用户取消返回 False。"""
+        try:
+            entry = self.rt.models.active() or {}
+            it = entry.get("input_types")
+            if isinstance(it, list) and "image" not in it:
+                mlabel = entry.get("label") or entry.get("model") or "当前模型"
+                return bool(messagebox.askyesno(
+                    "模型未标记支持图片",
+                    "当前模型「%s」的输入类型里没有勾选「图片」，发送后可能被拒绝或忽略。\n\n"
+                    "仍要添加图片吗？\n（如需开启，可到 设置 → 模型服务 → 更多 → 编辑模型 勾选图片）" % mlabel,
+                    parent=self.root))
+        except Exception:
+            pass
+        return True
+
     def _attach_images(self, paths: List[str]) -> None:
+        if paths and not self._confirm_image_input():
+            return
         room = attachments.MAX_IMAGES - len(self.attachments)
         if room <= 0:
             messagebox.showinfo(APP_TITLE, "一条消息最多添加 %d 张图片。" % attachments.MAX_IMAGES,
@@ -2552,6 +2747,8 @@ class DesktopApp(object):
             self.title_var.set(text[:18] + ("…" if len(text) > 18 else ""))
 
     def _clear_view(self) -> None:
+        self.change_buttons.clear()
+        self.latest_change_mid = None
         self._welcome_frame = None
         if hasattr(self, "_reply_texts"):
             self._reply_texts.clear()
@@ -2576,6 +2773,10 @@ class DesktopApp(object):
             child.destroy()
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
+        for tag in list(self.text.tag_names()):
+            if tag.startswith("hp_"):
+                self.text.tag_delete(tag)
+        self._hp_seq = 0
         self.text.configure(state="disabled")
 
     def _dismiss_welcome(self) -> None:
@@ -2691,34 +2892,26 @@ class DesktopApp(object):
 
     def _size_bubble(self, item: Dict[str, Any], max_text_width: int) -> None:
         width, height = self._bubble_metrics(item["text"], max_text_width)
+        width = max(60, width)
+        if item.get("bubble_w") == width:
+            return
         item["bubble_w"] = width
-        try:
-            frame = item["frame"]
-            if not frame.winfo_exists():
-                return
-            frame.configure(width=max(60, width), height=height)
-            self.text.update_idletasks()
-            self._measure_bubble(item)
-        except Exception:
-            pass
+        # 离屏气泡还没有实际宽度，先按字体估算，等 Text 布局完成再精确测量。
+        if width == item.get("measured_w"):
+            height = item["measured_h"]
+        item["frame"].configure(width=width, height=height)
 
     def _measure_bubble(self, item: Dict[str, Any]) -> None:
-        try:
-            view = item["view"]
-            frame = item["frame"]
-            if not view.winfo_exists() or not frame.winfo_exists():
-                return
-            view.update_idletasks()
-            counted = view.count("1.0", "end lineend", "update", "displaylines")
-            lines = counted[0] if isinstance(counted, (tuple, list)) else counted
-            view.configure(height=max(1, int(lines or 1)))
-            view.update_idletasks()
-            height = view.winfo_reqheight() + 10
-            width = item.get("bubble_w", frame.winfo_width())
-            if frame.winfo_width() != width or abs(frame.winfo_height() - height) > 1:
-                frame.configure(width=width, height=height)
-        except Exception:
-            pass
+        view, frame = item["view"], item["frame"]
+        width = view.winfo_width()
+        if width != item.get("bubble_w") or width == item.get("measured_w"):
+            return
+        # 按实际换行后的像素高度计算，包含行间距，避免 1px 宽时每个字都算一行。
+        pixels = int(view.tk.call(view._w, "count", "-update", "-ypixels", "1.0", "end"))
+        if pixels > 0:
+            item["measured_w"] = width
+            item["measured_h"] = pixels + 2 * view.winfo_pixels(view["pady"])
+            frame.configure(height=item["measured_h"])
 
     def _append_user_text(self, text: str) -> None:
         # 气泡用只读 Text 实现：既保持气泡外观，又能拖动选中、Ctrl+C 复制。
@@ -2740,29 +2933,18 @@ class DesktopApp(object):
         view.bind("<Button-3>", lambda e, v=view, c=text: self._bubble_menu(e, c, v))
         view.pack(fill="both", expand=True)
         item: Dict[str, Any] = {"frame": frame, "view": view, "text": text}
+        view.bind("<Configure>", lambda event: self._measure_bubble(item), add="+")
         self._user_bubbles.append(item)
         self._embed_user_widget(frame)
         self._size_bubble(item, self._bubble_wrap())
-        self.root.after_idle(lambda it=item: self._measure_bubble(it))
 
     def _bubble_menu(self, event: Any, text: str, widget: Any = None) -> None:
-        menu = self._menu()
+        items = []
         if widget is not None:
-            has_sel = bool(widget.tag_ranges("sel"))
-            menu.add_command(label="复制选中文字", state="normal" if has_sel else "disabled",
-                             command=lambda: self._copy_from_widget(widget))
-            menu.add_separator()
-        def copy_bubble() -> None:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(text)
-        menu.add_command(label="复制这条消息", command=copy_bubble)
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            try:
-                menu.grab_release()
-            except Exception:
-                pass
+            copy = (lambda: self._copy_from_widget(widget)) if widget.tag_ranges("sel") else None
+            items.extend([(None, "复制选中文字", "", copy), "sep"])
+        items.append((None, "复制这条消息", "", lambda: self._copy_text(text)))
+        ui_theme.ActionMenu(widget or self.root, items).open(event.x_root, event.y_root, min_width=158)
 
     def _append_user_image(self, name: str) -> None:
         path = attachments.display_image(self.current_sid or "", name)
@@ -2797,29 +2979,10 @@ class DesktopApp(object):
         except Exception:
             pass
 
-    def _build_text_menu(self) -> None:
-        menu = self._menu()
-        menu.add_command(label="复制选中文字", command=self._copy_selection)
-        menu.add_command(label="全选本页文字", command=self._select_all)
-        self._text_menu_widget = menu
-
     def _text_menu(self, event: Any) -> None:
-        menu = getattr(self, "_text_menu_widget", None)
-        if menu is None:
-            self._build_text_menu()
-            menu = self._text_menu_widget
-        has_sel = bool(self.text.tag_ranges("sel"))
-        try:
-            menu.entryconfigure(0, state="normal" if has_sel else "disabled")
-        except Exception:
-            pass
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            try:
-                menu.grab_release()
-            except Exception:
-                pass
+        copy = self._copy_selection if self.text.tag_ranges("sel") else None
+        items = [(None, "复制选中文字", "", copy), (None, "全选本页文字", "", self._select_all)]
+        ui_theme.ActionMenu(self.text, items).open(event.x_root, event.y_root, min_width=158)
 
     def _copy_from_widget(self, widget: Any) -> str:
         try:
@@ -2873,14 +3036,24 @@ class DesktopApp(object):
             return
         messagebox.showinfo("导出成功", "已保存到\n" + path, parent=self.root)
 
+    def _reply_margin(self, width):
+        # 用当前字体测量行长，宽屏上读到行尾也容易找到下一行。
+        return max(28, width - 40 - 70 * self._bubble_font.measure("中"))
+
+    def _table_width(self, width):
+        return max(240, min(width - 68, 84 * self._bubble_font.measure("中")))
+
     def _resize_reports(self, event: Any) -> None:
         # 进度栏只改变高度，避免气泡测量触发布局事件后递归测量。
         if getattr(self, "_report_width", None) == event.width:
             return
         self._report_width = event.width
+        self.text.tag_configure("agent", rmargin=self._reply_margin(event.width))
         # 启动时历史表格可能先于窗口布局，等实际宽度确定后再对齐。
         for child in self.text.winfo_children():
-            if getattr(child, "report_table", False) or getattr(child, "report_rule", False):
+            if getattr(child, "report_table", False):
+                child.configure(width=self._table_width(event.width))
+            elif getattr(child, "report_rule", False):
                 child.configure(width=max(240, event.width - 60))
         wrap = self._bubble_wrap(event.width)
         for item in self._user_bubbles:
@@ -2900,7 +3073,7 @@ class DesktopApp(object):
 
     def _report_style(self):
         style = ttk.Style(self.root)
-        style.configure("Report.Treeview", rowheight=self._bubble_font.metrics("linespace") + 12,
+        style.configure("Report.Treeview", rowheight=self._bubble_font.metrics("linespace") + 15,
                         font=("Microsoft YaHei UI", 11), foreground=INK, background=CARD,
                         fieldbackground=CARD, borderwidth=0)
         style.map("Report.Treeview", background=[("selected", BLUE_BG)],
@@ -2921,10 +3094,11 @@ class DesktopApp(object):
         rows = [row + [""] * (columns_count - len(row)) if len(row) < columns_count
                 else row[:columns_count] for row in rows]
         frame = tk.Frame(self.text, bg=CARD)
-        width = max(240, self.text.winfo_width() - 60)
+        width = self._table_width(self.text.winfo_width())
         columns = ["col%d" % n for n in range(columns_count)]
+        visible_rows = min(10, len(rows) - 1)
         grid = ttk.Treeview(frame, columns=columns, show="headings", style="Report.Treeview",
-                            height=min(7, len(rows)-1), selectmode="browse")
+                            height=visible_rows, selectmode="browse")
         # 先于 Treeview 类绑定处理，避免表格和外层对话同时滚动。
         def table_wheel(event):
             if not event.state & 0x5:
@@ -2935,6 +3109,7 @@ class DesktopApp(object):
                 view(-amount if event.delta > 0 else amount, "units")
             return "break"
         grid.bind("<MouseWheel>", table_wheel)
+        measured = []
         for n, col in enumerate(columns):
             align = aligns[n] if aligns and n < len(aligns) else None
             if align is None:
@@ -2944,9 +3119,15 @@ class DesktopApp(object):
             anchor = {"center": "center", "right": "e"}.get(align, "w")
             grid.heading(col, text="  " + rows[0][n], anchor=anchor)
             # 只抽样测宽，避免大表逐格跨 Tcl 调用。
-            samples = {row[n][:48] for row in rows[:32]}
-            size = max(84, min(max_width, 30 + max(font.measure(v) for v in samples)))
-            grid.column(col, width=size, minwidth=size, stretch=True, anchor=anchor)
+            samples = {row[n][:96] for row in rows[:32]}
+            measured.append(30 + max(font.measure(v) for v in samples))
+            size = max(84, min(max_width, measured[-1]))
+            grid.column(col, width=size, minwidth=size, stretch=False, anchor=anchor)
+        # 有长说明时把余宽让给长列，内容相近的列仍然均分余宽。
+        longest = max(measured)
+        for col, natural in zip(columns, measured):
+            if natural >= longest * 0.7:
+                grid.column(col, stretch=True)
         required_width = sum(grid.column(c, "minwidth") for c in columns)
         grid.tag_configure("stripe", background=FIELD_BG)
         for idx, row in enumerate(rows[1:]):
@@ -2954,6 +3135,10 @@ class DesktopApp(object):
         grid.grid(row=0, column=0, sticky="nsew")
         for side, axis, view in (("horizontal", "x", grid.xview), ("vertical", "y", grid.yview)):
             bar = ttk.Scrollbar(frame, orient=side, command=view)
+            if axis == "x":
+                horizontal = bar
+            else:
+                vertical = bar
             bar.bind("<MouseWheel>", table_wheel)
             bar.grid(row=int(axis == "x"), column=int(axis == "y"),
                      sticky="ew" if axis == "x" else "ns")
@@ -2979,10 +3164,11 @@ class DesktopApp(object):
             csv.writer(buf, delimiter="\t").writerows(rows)
             self._export(".xlsx", buf.getvalue())
         actions = tk.Frame(frame, bg=CARD)
-        actions.grid(row=2, column=0, sticky="w")
+        actions.grid(row=2, column=0, sticky="w", padx=6, pady=2)
         for label, action in (("复制表格", copy_table), ("导出 Excel", export_table)):
             tk.Button(actions, text=label, command=action, relief="flat",
-                      font=FONT_SMALL, bg=BLUE_BG, fg=INK).pack(side="left", padx=3)
+                      font=FONT_SMALL, bg=CARD, fg=MUTED, activebackground=BLUE_BG,
+                      activeforeground=BLUE, cursor="hand2").pack(side="left", padx=3)
         # 双击或点“展开本行”查看完整长文本，保持表格原有复制、导出和滚轮行为。
         detail = tk.Label(frame, bg=FIELD_BG, fg=INK, font=("Microsoft YaHei UI", 11),
                           justify="left", anchor="w", padx=10, pady=6)
@@ -2991,8 +3177,9 @@ class DesktopApp(object):
             # 初次布局前 actions 可能只有 1px，直接测量按钮避免滚动后表格突然增高。
             height = grid.winfo_reqheight() + expand.winfo_reqheight() + 4
             available = frame.winfo_width() if frame.winfo_width() > 1 else width
-            if required_width > available - (24 if len(rows) > 8 else 6):
-                height += bar.winfo_reqheight()
+            gutter = vertical.winfo_reqwidth() if len(rows) - 1 > visible_rows else 0
+            if required_width > available - gutter - 2:
+                height += horizontal.winfo_reqheight()
             if detail.winfo_manager():
                 height += detail.winfo_reqheight()
             if int(frame.cget("height")) != height:
@@ -3016,7 +3203,8 @@ class DesktopApp(object):
                 expand.configure(text="收起本行")
                 show_row()
         expand = tk.Button(actions, text="展开本行", command=toggle_row, relief="flat",
-                           font=FONT_SMALL, bg=BLUE_BG, fg=INK)
+                           font=FONT_SMALL, bg=CARD, fg=MUTED, activebackground=BLUE_BG,
+                           activeforeground=BLUE, cursor="hand2")
         expand.pack(side="left", padx=3)
         grid.bind("<Double-Button-1>", toggle_row)
         grid.bind("<<TreeviewSelect>>", lambda e: show_row() if detail.winfo_manager() else None)
@@ -3024,14 +3212,16 @@ class DesktopApp(object):
         grid.bind("<Configure>", resize)
         resize()
         self.text.window_create("end", window=frame)
-        self.text.insert("end", "\n", "agent")
+        self.text.tag_add("table_block", "end-2c", "end-1c")
+        self.text.insert("end", "\n", "table_block")
 
     def _reply_actions(self, content: str) -> None:
+        from miniagent.skill_panel import reply_draft
         # 所有消息共用几组点击事件，翻页时只需释放当前页的原文。
         t = self.text
         if not hasattr(self, "_reply_texts"):
             self._reply_texts = []
-            for action in ("copy", "quote", "word", "web"):
+            for action in ("copy", "quote", "word", "web", "save_skill"):
                 t.tag_configure(action, font=FONT_SMALL, foreground=MUTED, spacing3=8)
                 t.tag_bind(action, "<Enter>", lambda e, a=action: (t.configure(cursor="hand2"), t.tag_configure(a, foreground=BLUE)))
                 t.tag_bind(action, "<Leave>", lambda e, a=action: (t.configure(cursor="xterm"), t.tag_configure(a, foreground=MUTED)))
@@ -3039,6 +3229,8 @@ class DesktopApp(object):
             t.tag_raise("sel")
         ref = "reply_%d" % len(self._reply_texts)
         self._reply_texts.append(content)
+        if reply_draft(content):
+            t.insert("end", "保存为技能", ("hint", "save_skill", ref))
         for action, label in (("copy", "复制回复"), ("quote", "引用"),
                               ("word", "保存为 Word"), ("web", "网页预览")):
             t.insert("end", "  ", "hint")
@@ -3063,9 +3255,32 @@ class DesktopApp(object):
             self._export(".docx", content)
         elif action == "web":
             self.open_preview(content)
+        elif action == "save_skill":
+            from miniagent.skill_panel import reply_draft
+            draft = reply_draft(content)
+            if draft:
+                win = self.open_skills()
+                if win and not win.skill_panel.dirty():
+                    win.skill_panel.editor(draft=draft)
         return "break"
 
     # ── Markdown 富文本渲染 ─────────────────────────────────
+    def _render_summary(self, body, content):
+        # 摘要复用聊天排版，链接和嵌入控件只属于当前弹层。
+        from copy import copy
+        view = copy(self)
+        view.text = body
+        view._welcome_frame = view._hover_link = None
+        view._link_targets, view._link_by_url = {}, {}
+        view._diagram_bodies, view._user_bubbles, view._tool_wraps = [], [], []
+        view.rendering_page = True
+        view._report_width = None
+        view._on_text_mousewheel = lambda e: body.yview_scroll(-3 if e.delta > 0 else 3, "units") or "break"
+        view._configure_tags()
+        body.bind("<Configure>", view._resize_reports)
+        view._rich_answer(content, follow=False, actions=False)
+        body.yview_moveto(0)
+
     def _rich_answer(self, content: str, follow: Optional[bool] = None, actions=True, full=None) -> None:
         """把 Markdown 解析成标签和控件；模型输出始终当纯文本处理。"""
         from miniagent.mdblocks import parse_markdown
@@ -3118,8 +3333,8 @@ class DesktopApp(object):
                 indent = 20 + level * self._bubble_font.measure("中 ")
                 hang = self._bubble_font.measure(marker)
                 li = "li_%d_%d" % (level, hang)
-                t.tag_config(li, lmargin1=indent, lmargin2=indent + hang, rmargin=26,
-                             spacing1=1, spacing3=4)
+                t.tag_config(li, lmargin1=indent, lmargin2=indent + hang,
+                             spacing1=3, spacing2=6, spacing3=6)
                 t.insert("end", marker, ("agent", li, "marker"))
                 self._render_inline(item.get("text", ""), ("agent", li))
                 t.insert("end", "\n", ("agent", li))
@@ -3455,6 +3670,22 @@ class DesktopApp(object):
             return ("$ " + command) if command else ""
         if name == "python_eval":
             return str(arguments.get("code") or "")
+        if name == "edit_file":
+            if isinstance(arguments.get("edits"), list):
+                parts = [str(arguments.get("path", ""))]
+                for i, edit in enumerate(arguments["edits"], 1):
+                    if isinstance(edit, dict):
+                        if "insert_before" in edit or "insert_after" in edit:
+                            before = "insert_before" in edit
+                            parts.append("第 %d 处 · %s\n%s\n%s" % (
+                                i, edit.get("insert_before" if before else "insert_after"),
+                                "在该行前插入" if before else "在该行后插入", edit.get("new_string", "")))
+                            continue
+                        parts.append("第 %d 处 · %s\n%s\n替换为\n%s" % (
+                            i, edit.get("range_anchor") or edit.get("anchor") or "原文", edit.get("old_string", ""), edit.get("new_string", "")))
+                return "\n\n".join(parts)
+            return "%s\n\n原文\n%s\n\n替换为\n%s" % (
+                arguments.get("path", ""), arguments.get("old_string", ""), arguments.get("new_string", ""))
         if name in ("write_file", "create_document"):
             path = str(arguments.get("path") or "")
             content = str(arguments.get("content") or "")
@@ -3463,59 +3694,35 @@ class DesktopApp(object):
             return str(arguments.get("url") or arguments.get("query") or "")
         return ""
 
-    def open_tasks(self):
-        if self.task_window and self.task_window.winfo_exists():
-            self.task_window.lift()
-            self._refresh_tasks()
-            return
-        win = self.task_window = tk.Toplevel(self.root)
-        win.title("任务中心")
-        win.transient(self.root)
-        win.configure(bg=CARD, padx=14, pady=12)
-        _apply_window_icon(win)
-        self.task_hint = tk.Label(win, bg=CARD, fg=MUTED, font=FONT_SMALL)
-        self.task_hint.pack(anchor="w", pady=(0, 10))
-        actions = tk.Frame(win, bg=CARD)
-        actions.pack(side="bottom", fill="x", pady=(10, 0))
-        ui_theme.flat_button(actions, "定时任务", self.scheduler.open, fg=BLUE,
-                             bg=FIELD_BG).pack(side="left")
-        ui_theme.flat_button(actions, "查看原会话", self._open_task, bg=BLUE, fg="white",
-                             hover_bg=ui_theme.BLUE_HOVER).pack(side="right")
-        ui_theme.flat_button(actions, "文件变更", self._open_changes, fg=BLUE,
-                             bg=FIELD_BG).pack(side="right", padx=8)
-        tree = self.task_tree = ttk.Treeview(win, columns=("status", "title", "session", "time"),
-                                            show="headings", selectmode="browse", height=12)
-        for key, name, width in zip(tree["columns"], ("状态", "任务", "会话", "发起时间"),
-                                    (90, 260, 155, 125)):
-            tree.heading(key, text=name, anchor="w")
-            tree.column(key, width=width, anchor="w")
-        scroll = ttk.Scrollbar(win, command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        tree.pack(fill="both", expand=True)
-        tree.bind("<Double-1>", self._open_task)
-        tree.bind("<Return>", self._open_task)
-        win.bind("<Escape>", lambda e: win.destroy())
-        self._refresh_tasks()
+    def _session_badge(self, item):
+        label, color = item.relative_time, SIDE_FAINT
+        if item.archived:
+            label = "已归档"
+        elif self.busy and item.sid == self.current_sid:
+            if self.pending_confirms or self.deferred_confirm:
+                label, color = "待确认", AMBER
+            else:
+                label, color = "执行" + "." * (1 + int(time.monotonic()) % 3), BLUE
+        # 旧记录的“有失败”只表示某一步出错，不能据此判定整轮异常。
+        elif item.last_status in ("失败", "未全部完成", "执行中"):
+            label, color = ("中断" if item.last_status == "执行中" else "异常"), RED
+        elif item.match_id:
+            label, color = "提问", BLUE
+        if item.time_lbl.cget("text") != label or item.time_lbl.cget("fg") != color:
+            item.time_lbl.configure(text=label, fg=color)
 
-    def _refresh_tasks(self):
-        if not self.task_window or not self.task_window.winfo_exists():
-            return
-        tree = self.task_tree
-        selected = tree.selection()
-        tree.delete(*tree.get_children())
-        self.task_sessions = {}
-        for mid, sid, status, ts, title, session in db.list_tasks():
-            key = str(mid)
-            self.task_sessions[key] = sid
-            if status == "执行中" and mid != self.task_mid:
-                status = "已中断"
-            tree.insert("", "end", iid=key, values=(status, _brief(title, 32), _brief(session, 18),
-                                                   time.strftime("%m-%d %H:%M", time.localtime(ts))))
-        self.task_hint.configure(text="最近 100 条工具任务  ·  双击查看原会话" if self.task_sessions
-                                 else "暂无任务。助手调用工具后，记录会显示在这里。")
-        if selected and tree.exists(selected[0]):
-            tree.selection_set(selected[0])
+    def _select_session(self, item):
+        sid, mid = item.sid, item.match_id
+        if self.busy:
+            return self._set_status("请等本轮结束后再切换会话")
+        if item.archived:
+            self._unarchive_session(sid, open_after=True)
+        elif not mid or sid != self.current_sid:
+            self._load_session(sid)
+        if mid and self.current_sid == sid:
+            target = db.message_offset(sid, mid)
+            page = 0 if target < self.latest_size else 1 + (target - self.latest_size) // PAGE_SIZE
+            self._show_page(page, target)
 
     def _cleanup_backups(self, periodic=False):
         try:
@@ -3525,22 +3732,45 @@ class DesktopApp(object):
         if periodic:
             self.root.after(86400000, lambda: self._cleanup_backups(periodic=True))
 
-    def _open_changes(self):
-        selected = self.task_tree.selection()
-        if not selected or self.busy:
-            self.task_hint.configure(text="请等执行结束后选择一条任务。")
+    def _show_changes(self, request):
+        mid = request["id"]
+        # 已撤销或过期的轮次也要记住，避免连续说「撤销」时误选更早的文件。
+        if request.get("had_changes"):
+            self.latest_change_mid = mid
+        status = request.get("task_status")
+        if status == "有失败":
+            self._append_hint("部分工具调用失败")
+        elif status in ("已停止", "已取消", "失败", "未全部完成", "执行中"):
+            self._append_hint("已中断" if status == "执行中" else status)
+        try:
+            rows = changes.records(mid)
+        except Exception:
+            write_log(traceback.format_exc())
+            self._append_hint("文件变更记录暂时无法读取")
             return
-        mid = int(selected[0])
+        if not rows:
+            if request.get("had_changes"):
+                self._append_hint("文件备份已过期或已撤销，无法再次恢复。")
+            return
+        btn = ui_theme.flat_button(self.text, "文件变更 · %d 个文件" % len(rows),
+                                   lambda: self._open_changes(mid), bg=FIELD_BG, fg=BLUE)
+        self.change_buttons[mid] = btn
+        self.latest_change_mid = mid
+        self._embed(btn)
+        return True
+
+    def _open_changes(self, mid):
+        if self.busy:
+            return self._set_status("请等当前操作结束后再查看文件变更")
         try:
             rows = changes.records(mid)
         except Exception as exc:
-            return messagebox.showerror("读取备份失败", str(exc), parent=self.task_window)
+            return messagebox.showerror("读取备份失败", str(exc), parent=self.root)
         if not rows:
-            self.task_hint.configure(text="没有可撤销的记录。备份保留 7 天，命令和脚本仅记录有限范围。")
-            return
-        win = tk.Toplevel(self.task_window)
-        win.title("文件变更 · " + self.task_tree.item(selected[0], "values")[1])
-        win.transient(self.task_window)
+            return messagebox.showinfo("文件变更", "备份已过期或已撤销。", parent=self.root)
+        win = tk.Toplevel(self.root)
+        win.title("文件变更")
+        win.transient(self.root)
         win.configure(bg=CARD, padx=14, pady=12)
         _apply_window_icon(win)
         tk.Label(win, text="本地备份保留 7 天。带 * 的文件在命令或脚本运行期间变化，可能来自其他程序。",
@@ -3574,71 +3804,63 @@ class DesktopApp(object):
                 view.insert("end", line + "\n", tag)
             view.configure(state="disabled")
 
-        def restore(all_files):
-            keys = tree.get_children() if all_files else tree.selection()
+        def refresh(records):
+            tree.delete(*tree.get_children())
+            for row in records:
+                kind = (row["kind"] or "未确认") + (" *" if row["indirect"] else "")
+                tree.insert("", "end", values=(kind, row["path"]))
+            if records:
+                tree.selection_set(tree.get_children()[0])
+            else:
+                win.destroy()
+
+        def restore(whole):
+            keys = tree.get_children() if whole else tree.selection()
             if not keys or self.busy:
                 return
             files = [tree.item(key, "values") for key in keys]
-            prompt = "撤销 %d 个文件的变更？新增文件将被删除，其他文件将恢复到本轮开始前。" % len(files)
-            prompt += "\n\n" + "\n".join(kind + "  " + path for kind, path in files[:6])
+            prompt = "确认撤销 %d 个文件的变更？\n新增文件会被删除，其他文件将恢复到本轮开始前。\n\n" % len(files)
+            prompt += "\n".join(kind + "  " + path for kind, path in files[:6])
             if len(files) > 6:
-                prompt += "\n…另有 %d 个文件" % (len(files) - 6)
+                prompt += "\n另有 %d 个文件，请核对窗口中的完整清单。" % (len(files) - 6)
             if any("*" in kind for kind, path in files):
                 prompt += "\n包含命令期间的变化，请确认没有其他程序的修改。"
-            if not messagebox.askyesno("确认撤销", prompt, parent=win) or self.busy:
+            if not messagebox.askyesno("确认撤销", prompt, default="no", parent=win) or self.busy:
                 return
             try:
                 changes.undo(mid, [path for kind, path in files])
-                self.task_hint.configure(text="已撤销 %d 个文件的变更。" % len(files))
+                self._set_status("已撤销 %d 个文件的变更" % len(files))
             except Exception as exc:
                 messagebox.showerror("未全部撤销，请核对剩余文件", str(exc), parent=win)
-            win.destroy()
-            if changes.records(mid) and self.task_tree.exists(str(mid)):
-                self.task_tree.selection_set(str(mid))
-                self._open_changes()
+            # 部分恢复也可能成功，按磁盘上实际剩余的记录更新两处入口。
+            try:
+                remaining = changes.records(mid)
+            except Exception as exc:
+                messagebox.showerror("读取备份失败", str(exc), parent=win)
+                win.destroy()
+                return
+            btn = self.change_buttons.get(mid)
+            if btn and btn.winfo_exists():
+                if remaining:
+                    btn.configure(text="文件变更 · %d 个文件" % len(remaining))
+                else:
+                    btn.configure(text="文件变更已撤销", state="disabled")
+            refresh(remaining)
 
         tree.bind("<<TreeviewSelect>>", show)
-        for row in rows:
-            kind = (row["kind"] or "未确认") + (" *" if row["indirect"] else "")
-            tree.insert("", "end", values=(kind, row["path"]))
-        tree.selection_set(tree.get_children()[0])
-        for title, all_files in (("撤销整轮", True), ("撤销选中", False)):
-            ui_theme.flat_button(win, title, lambda flag=all_files: restore(flag),
+        refresh(rows)
+        for title, whole in (("撤销整轮", True), ("撤销选中", False)):
+            ui_theme.flat_button(win, title, lambda flag=whole: restore(flag),
                                  bg=FIELD_BG, fg=BLUE).pack(side="right", padx=4, pady=(10, 0))
+        win.grab_set()
         win.bind("<Escape>", lambda e: win.destroy())
         return win
 
-    def _open_task(self, event=None):
-        selected = self.task_tree.selection()
-        if not selected:
-            return
-        mid = selected[0]
-        sid = self.task_sessions[mid]
-        if self.busy:
-            if int(mid) == self.task_mid:
-                self.task_window.destroy()
-                self._latest()
-            else:
-                self.task_hint.configure(text="请等当前任务结束后再查看其他任务。")
-            return
-        if self.current_sid != sid:
-            self._load_session(sid)
-            if self.current_sid != sid:
-                return
-        target = db.task_offset(sid, int(mid))
-        if target == 0 and self.page_index == 0:
-            self.text.see("end")
-        else:
-            page = 0 if target < self.latest_size else 1 + (target - self.latest_size) // PAGE_SIZE
-            self._show_page(page, target)
-        self.task_window.destroy()
-
-    def _record_task(self, status):
+    def _record_task(self, status, had_changes=False):
         if self.task_mid is None:
             return
         try:
-            db.set_task_status(self.task_mid, status)
-            self._refresh_tasks()
+            db.set_task_status(self.task_mid, status, had_changes)
         except Exception as exc:
             write_log("任务记录更新失败：%s" % exc)
 
@@ -3651,8 +3873,6 @@ class DesktopApp(object):
         self.supplements = []
         self.live_started = time.monotonic()
         self.live_bar.grid(row=3, column=0, columnspan=2, sticky="ew")
-        if self.steering is not None:
-            self.inject_btn.pack(side="right")
         self.process_start = self.text.index("end-1c")
         self.thought_start = len(self._thought_blocks)
         self.process_tag = "process_%s" % self.task_mid
@@ -3672,6 +3892,8 @@ class DesktopApp(object):
         if self.live_tick == elapsed:
             return
         self.live_tick = elapsed
+        if self.current_sid in self._session_items:
+            self._session_badge(self._session_items[self.current_sid][0])
         action = self.live_action
         if self.stop_requested.is_set():
             action = "正在停止，等待当前操作结束"
@@ -3888,43 +4110,31 @@ class DesktopApp(object):
         self._pending_tools = []
 
     def _stream_chunk(self, chunk):
-        # 只排版已经闭合的普通段落。跨空行的围栏、公式和脚注留到收尾统一处理。
-        t = self.text
-        self._insert(chunk, "agent")
-        if self._stream_complex:
-            return
-        self._stream_pending.append(chunk)
-        if not self.follow_output:
-            self._stream_complex = True
-            self._stream_pending = []
-            return
-        if "\n" not in chunk:
-            return
-        pending = "".join(self._stream_pending)
-        boundary = pending.rfind("\n\n")
-        if boundary < 0:
-            if len(pending) > 16000:
-                self._stream_complex = True
-            return
-        end = boundary + 2
-        body, rest = pending[:end], pending[end:]
         from miniagent.mdblocks import parse_markdown
-        blocks = parse_markdown(body)
-        if any(b["type"] not in ("heading", "list", "quote", "paragraph") for b in blocks):
-            self._stream_complex = True
+        t = self.text
+        body = self._md_stream.feed(chunk)
+        if not body:
+            self._insert(chunk, "agent")
             return
+        follow = self._following()
+        # 只替换刚闭合的部分，后面尚未成形的内容继续按原文显示。
+        rest = chunk[chunk.rfind("\n") + 1:]
+        if self._md_stream.lines:
+            rest = "".join(self._md_stream.lines) + rest
         t.configure(state="normal")
         try:
             t.delete("md_tail", "end-1c")
-            for block in blocks:
+            for block in parse_markdown(body):
+                # 脚注要排到全文末尾，公式和图表的预览需要完整回复。
+                if block["type"] in ("footnotes", "math") or block.get("lang") == "mermaid":
+                    self._md_stream.reflow = True
                 self._render_block(block, body)
             t.mark_set("md_tail", "end-1c")
             t.insert("end", rest, "agent")
         finally:
             t.configure(state="disabled")
-        self._stream_done += end
-        self._stream_pending = [rest]
-        if self._following():
+        self._stream_done += len(body)
+        if follow:
             t.see("end")
 
     def _close_answer(self, final: str = "") -> None:
@@ -3936,9 +4146,11 @@ class DesktopApp(object):
             anchor = t.index("@0,0") if not follow else None
             raw = "".join(self.answer_buf)
             done = getattr(self, "_stream_done", 0) if not final or raw == final else 0
+            if getattr(getattr(self, "_md_stream", None), "reflow", False):
+                done = 0
             start = t.index("md_tail" if done else "reply_start")
             sample = t.get(anchor, anchor + " +40c") if anchor and t.compare(anchor, ">=", start) else ""
-            self._stream_pending = []
+            self._md_stream = None
             t.configure(state="normal")
             t.delete(start, "end-1c")
             t.mark_unset("md_tail")
@@ -4121,8 +4333,8 @@ class DesktopApp(object):
                 self.text.mark_gravity("reply_start", "left")
                 self.answer_started = True
                 self._stream_done = 0
-                self._stream_pending = []
-                self._stream_complex = False
+                from miniagent.mdblocks import MarkdownStream
+                self._md_stream = MarkdownStream()
                 self.text.mark_set("md_tail", "reply_start")
                 self.text.mark_gravity("md_tail", "left")
             self.answer_buf.append(chunk)
@@ -4173,8 +4385,7 @@ class DesktopApp(object):
             self.error_shown = True
             write_log("对话报错：%s | 原始：%s" % (info["title"], info["raw"]))
         elif kind == "stopped":
-            self._record_task("已停止")
-            self.task_mid = None
+            self.task_outcome = "已停止"
             self._show_progress("已停止")
             self._close_answer()
             self._close_thought()
@@ -4201,18 +4412,18 @@ class DesktopApp(object):
                 self._resume_button()
             steps = self._tool_cards[self.progress_start:]
             states = {step["progress"] for step in steps}
-            status = "已完成" if not states or states == {"完成"} else "有失败" if "失败" in states else "未全部完成"
-            status = "失败" if self.error_shown else self.task_outcome or status
+            # 工具失败后模型可以换方法继续，明确的整轮结果优先于步骤状态。
+            status = "失败" if self.error_shown else self.task_outcome
+            if not status:
+                recovered = self.pending_final.strip() and states <= {"完成", "失败"}
+                status = "已完成" if recovered or states <= {"完成"} else "未全部完成"
             if status == "已完成" and self.follow_output:
                 self.progress_panel.grid_remove()
-            if steps or self.scheduler.running or self.task_outcome:
-                self._record_task(status)
-                try:
-                    count = len(changes.records(self.task_mid)) if self.task_mid else 0
-                    if count:
-                        self._append_hint("本轮涉及 %d 个文件，可在「任务中心 → 文件变更」查看和撤销。" % count)
-                except Exception:
-                    write_log(traceback.format_exc())
+            if self.task_mid:
+                changed = self._show_changes({"id": self.task_mid})
+                if changed or steps or self.scheduler.running or self.task_outcome or self.error_shown:
+                    self._record_task(status, bool(changed))
+                self._refresh_sessions()
             if self.task_mid and (self.tray_hidden or self.root.state() == "iconic"
                                   or self.scheduler.running or not self.root.focus_displayof()):
                 self.notify("MiniAgent · " + status, "打开 MiniAgent 查看本次结果。",
@@ -4256,7 +4467,6 @@ class DesktopApp(object):
                         meta["supplements"] = list(self.supplements)
                     db.add_message(self.current_sid, "assistant", answer, meta or None)
                     self.page_count += 1
-                    self._refresh_sessions()
                 except Exception as exc:
                     self.resume_available = False
                     messagebox.showerror(APP_TITLE, "回复未能保存，请复制留存。%s" % exc, parent=self.root)
@@ -4281,7 +4491,6 @@ class DesktopApp(object):
                 self._append_hint("补充要求未完成，已放回输入框，请核对后再发。")
             self.live_started = self.steering = None
             self.live_bar.grid_remove()
-            self.inject_btn.pack_forget()
         self.model_box.configure(state="readonly")
         self.effort_box.configure(state="readonly")
         if getattr(self, "model_menu", None) is not None:
@@ -4310,17 +4519,20 @@ class DesktopApp(object):
                     pass
 
     def refresh_balance(self, manual: bool = False) -> None:
-        """后台查询 DeepSeek 账户余额；失败不打扰，点击可手动重查。"""
+        """后台查询 DeepSeek 账户余额；不支持查余额的渠道直接隐藏余额行，不占用状态提示。"""
         try:
             configured = bool(deepseek_api.deepseek_root(self.rt.cfg))
         except Exception:
             configured = False
         if not configured:
-            self.balance_var.set("余额：未配置 DeepSeek")
-            self.balance_label.configure(fg=SIDE_DIM)
+            if self.balance_label.winfo_manager():
+                self.balance_label.pack_forget()
+            self.balance_var.set("")
             if manual:
-                self._set_status("需要先在左下角「设置」里填好 DeepSeek API Key")
+                self._set_status("")
             return
+        if not self.balance_label.winfo_manager():
+            self.balance_label.pack(before=self.status_row, fill="x", anchor="w")
         self.balance_var.set("余额：查询中…")
 
         def work() -> None:
@@ -4348,15 +4560,24 @@ class DesktopApp(object):
                 self.model_box.current(self._model_ids.index(cur))
             else:
                 self.model_var.set("")
-            labels = [label for label, _ in EFFORT_CHOICES]
-            codes = [code for _, code in EFFORT_CHOICES]
-            self.effort_box["values"] = labels
-            cur = str(self.rt.cfg.get("reasoning_effort", "") or "").strip().lower()
-            if cur in ("", "default", "medium", "xhigh"):
-                cur = "high"
-            elif cur == "off":
-                cur = "none"
-            self.effort_var.set(labels[codes.index(cur)] if cur in codes else labels[1])
+            entry = self.rt.models.active() or {}
+            raw_pairs = effort_choices_for_model(entry)
+            t = entry.get("thinking")
+            explicit_no_thinking = isinstance(t, dict) and not t.get("supported")
+            if explicit_no_thinking or not raw_pairs:
+                self._effort_box_map = {}
+                self.effort_box["values"] = ["不支持思考"]
+                self.effort_var.set("不支持思考")
+                self.effort_box.configure(state="disabled")
+            else:
+                pairs = [("思考·" + l, c) for l, c in raw_pairs]
+                self._effort_box_map = {l: c for l, c in pairs}
+                labels = [l for l, _ in pairs]
+                codes = [c for _, c in pairs]
+                self.effort_box["values"] = labels
+                self.effort_box.configure(state="readonly")
+                cur = effective_effort_code(entry, self.rt.cfg.get("reasoning_effort", ""))
+                self.effort_var.set(labels[codes.index(cur)])
             for pk_name in ("model_picker", "effort_picker"):
                 pk = getattr(self, pk_name, None)
                 if pk is not None:
@@ -4403,28 +4624,36 @@ class DesktopApp(object):
         return None
 
     def _on_effort_pick(self, event: Any = None) -> None:
-        try:
-            idx = list(self.effort_box["values"]).index(self.effort_var.get())
-            code = EFFORT_CHOICES[idx][1]
-        except (ValueError, IndexError, AttributeError):
-            return
-        self.rt.cfg.set("reasoning_effort", code)
-        try:
-            self.rt.cfg.save(self.rt.config_path)
-        except Exception as exc:
-            write_log("保存思考等级失败：%s" % exc)
-        self.effort_picker.sync()
-        self._append_hint("思考等级已设为「%s」" % self.effort_var.get().replace("思考·", ""))
-        mm = getattr(self, "model_menu", None)
-        if mm is not None:
-            mm.refresh_trigger()
+        val = self.effort_var.get()
+        code = (getattr(self, "_effort_box_map", {}) or {}).get(val)
+        if not code:
+            try:
+                idx = list(self.effort_box["values"]).index(val)
+                code = EFFORT_CHOICES[idx][1]
+            except (ValueError, IndexError, AttributeError):
+                return
+        self._set_effort_code(code)
 
     def _set_effort_code(self, code: str) -> None:
-        for label, c in EFFORT_CHOICES:
-            if c == code:
-                self.effort_var.set(label)
-                self._on_effort_pick(None)
-                return
+        code = str(code or "").strip().lower()
+        if code == "off":
+            code = "none"
+        entry = self.rt.models.active() or {}
+        t = entry.get("thinking")
+        if isinstance(t, dict) and not t.get("supported"):
+            self._refresh_pickers()
+            return
+        if isinstance(t, dict) and t.get("supported"):
+            code = effective_effort_code({"thinking": t}, code)
+        if hasattr(self.rt, "set_model_effort"):
+            self.rt.set_model_effort(code)
+        else:
+            self.rt.cfg.set("reasoning_effort", code)
+            self.rt.cfg.save(self.rt.config_path)
+        self._refresh_pickers()
+        short = {"none": "关闭", "minimal": "极简", "low": "低", "medium": "中",
+                 "high": "高", "xhigh": "超高", "max": "最强"}.get(code, code)
+        self._append_hint("当前模型的思考强度已设为「%s」" % short)
 
     def _set_permission_ui(self) -> None:
         labels = [label for label, _ in PERMISSION_MODES]
@@ -4475,6 +4704,8 @@ class DesktopApp(object):
             messagebox.showinfo(APP_TITLE, "一条消息最多添加 %d 张图片。" % attachments.MAX_IMAGES,
                                 parent=self.root)
             return "break"
+        if not self._confirm_image_input():
+            return "break"
         try:
             item = attachments.save_bmp_bytes(self.current_sid, bmp, "剪贴板图片")
         except Exception as exc:
@@ -4498,11 +4729,26 @@ class DesktopApp(object):
         docs = list(self.doc_attachments)
         if not content and not pending and not docs:
             return
+        # 明确的整轮恢复请求只做本地引导，不交给模型猜测原文件内容。
+        if not pending and not docs and not self.scheduler.running and re.fullmatch(
+                r"(?:请|帮我|请帮我)?(?:撤销(?:刚才|上次|上一轮)?(?:的)?(?:文件)?(?:修改|变更|操作)?|"
+                r"(?:把|将)?(?:刚才|上次|上一轮)?(?:的)?(?:文件|修改|变更)(?:全部)?恢复(?:到)?原样|恢复原样)[。！! ]*", content):
+            if self.busy:
+                return self._set_status("请等当前操作结束后再撤销")
+            if self.input.get("1.0", "end-1c").strip() == content:
+                self.input.delete("1.0", "end")
+            if not self.page_index and self.latest_change_mid is not None:
+                self._open_changes(self.latest_change_mid)
+            else:
+                messagebox.showinfo("撤销文件修改", "请找到对应回复，点击「文件变更」核对后撤销。备份保留 7 天。",
+                                    parent=self.root)
+            return
         if self.busy:
             if self.steering is None or self.stop_requested.is_set() or pending or docs:
                 self._set_status("当前无法插入，文字已保留，请在任务结束后发送")
                 return
             self.steering.put(content)
+            self._latest()
             self.input.delete("1.0", "end")
             self.live_tick = -1
             self._refresh_live()
@@ -4525,6 +4771,7 @@ class DesktopApp(object):
         self.draft_before_send = self.input.get("1.0", "end-1c")
         self.input.delete("1.0", "end")
         if context_panel.should_auto_compact(self):
+            self._latest()
             # 触发自动压缩时先自动整理摘要，完成后（或失败降级后）再接着发这句话。
             context_panel.start_auto_compact(
                 self, lambda: self._send_message(content, pending, docs))
@@ -4570,7 +4817,6 @@ class DesktopApp(object):
         self._refresh_attachments()
         if not self.page_count:
             self._clear_view()
-        self._latest()
         self._append_user(store_text, selected)
         self._reset_progress()
         first_turn = self.page_count == 0
@@ -4605,6 +4851,8 @@ class DesktopApp(object):
             self._append_hint("带图片的消息直接执行，不经过计划模式。")
         image_paths = [item["path"] for item in pending]
         self._start_live(plan)
+        # 气泡和进度栏都会改变可视高度，等两者就位再跟随。
+        self._latest()
         self._set_status("正在生成计划…" if plan else "正在回复…")
         threading.Thread(target=self._chat_worker, args=(agent_content, plan, image_paths, first_turn),
                          daemon=True).start()
@@ -4905,11 +5153,14 @@ class DesktopApp(object):
         if tool.name == "create_document" and tool.source == "builtin":
             path = os.path.abspath(os.path.join(self.rt.cfg.get("workspace", "."), arguments["path"]))
             text = "新建文件（不会覆盖已有文件）\n%s\n\n内容预览\n%s" % (path, arguments["content"])
+        if tool.source == "builtin" and tool.name == "edit_file":
+            text = "局部编辑（全部匹配后一次写入）\n工作目录：%s\n%s" % (
+                self.rt.cfg.get("workspace", "."), self._tool_preview(tool.name, arguments))
         if tool.source == "builtin" and tool.name == "write_file":
             text = changes.write_preview(self.rt.cfg.get("workspace", "."), arguments)
         if tool.name in ("run_command", "python_eval"):
             text += "\n\n仅尝试备份工作目录内的普通文件（最多 2000 个、64 MB）。命令可能产生无法撤销的更改。"
-        if tool.name in ("read_file", "grep_text"):
+        if tool.name in ("read_file", "grep_text", "get_symbols"):
             text += "\n\n读取的内容可能随对话发送给当前模型。"
         return self._ask(text, tool.name, key)
 
@@ -5311,11 +5562,6 @@ class DesktopApp(object):
                     self._build_welcome()
             except Exception:
                 pass
-        if getattr(self, "_text_menu_widget", None) is not None:
-            try:
-                self._text_menu_widget.configure(bg=CARD, fg=INK, activebackground=BLUE_BG, activeforeground=BLUE)
-            except Exception:
-                pass
         if self.progress_panel.winfo_manager():
             self._show_progress(self.progress_end)
         _apply_window_icon(self.root)
@@ -5379,16 +5625,25 @@ class DesktopApp(object):
                     self._restore_window()
             return
         if action == "menu":
-            action = self.tray.menu()
+            # 托盘事件已在 Tk 主线程分发，主窗口隐藏时也能独立弹出菜单。
+            owner = self.root.grab_current() or self.root
+            items = [
+                ("sparkle", "打开 MiniAgent", "", lambda: self._tray_action("show")),
+                ("clock", "定时任务", "", lambda: self._tray_action("cron")),
+                "sep",
+                ("close", "退出 MiniAgent", "", lambda: self._tray_action("exit")),
+            ]
+            menu = ui_theme.ActionMenu(owner, items)
+            menu.open(*self.root.winfo_pointerxy())
+            menu.pop.focus_force()
+            return
         if not action:
             return
         if action == "exit":
             return self.on_close(force=True)
         self._restore_window()
         if not self._dialog_alive():
-            if action == "tasks":
-                self.open_tasks()
-            elif action == "cron":
+            if action == "cron":
                 self.scheduler.open()
 
     def on_close(self, force: bool = False) -> None:

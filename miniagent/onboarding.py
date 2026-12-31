@@ -59,10 +59,12 @@ TOOL_FRIENDLY: Dict[str, Tuple[str, str]] = {
     "update_plan": ("更新清单", "正在更新任务清单"),
     "read_file":     ("读取文件", "正在读取文件 {x}"),
     "create_document": ("新建文档", "正在新建文档 {x}"),
+    "edit_file":     ("局部编辑", "正在修改文件 {x}"),
     "write_file":    ("写入文件", "正在写入文件 {x}"),
     "delete_temp_files": ("清理临时文件", "正在清理临时文件"),
     "list_dir":      ("查看文件夹", "正在查看文件夹 {x}"),
     "search_files":  ("查找文件", "正在查找文件 {x}"),
+    "get_symbols":   ("查看代码结构", "正在查看代码结构 {x}"),
     "grep_text":     ("搜索内容", "正在搜索内容 {x}"),
     "run_command":   ("执行命令", "正在执行命令 {x}"),
     "python_eval":   ("运行代码", "正在运行一段 Python 代码"),
@@ -122,9 +124,13 @@ ERROR_RULES: List[Tuple[Any, str, str, str]] = [
      "模型额度用完了，或者请求太频繁",
      "等一会儿再试；如果用的是云端服务，去服务商后台看看余额。",
      "setup"),
-    (re.compile(r"404|model.?not.?found|does.?not.?exist|unknown.?model", re.I),
+    (re.compile(r"model.?not.?found|does.?not.?exist|unknown.?model|invalid.{0,12}model|模型.{0,8}(不对|不存在|错误|无效)", re.I),
      "模型名字不对",
-     "打开设置，把模型名改成服务商提供的准确名称。",
+     "打开设置，把模型名改成服务商提供的准确名称，或点「添加模型」从列表里选。",
+     "setup"),
+    (re.compile(r"\b404\b", re.I),
+     "接口路径找不到（404）",
+     "通常是服务地址或接口格式不匹配。检查协议格式（OpenAI 兼容 / Anthropic）是否与服务商一致、Base URL 是否填对；也可核对模型 ID。",
      "setup"),
     (re.compile(r"timed? ?out|timeout|超时", re.I),
      "模型响应太慢，超时了",
@@ -303,21 +309,26 @@ def test_connection(cfg: Any, timeout: int = 5) -> Dict[str, Any]:
     provider = str(cfg.get("provider", "") or "")
     if provider == "mock":
         return {"ok": True, "message": "演示模式不需要连接，直接发消息试试吧"}
-    base = str(cfg.get("api_base", "") or "").rstrip("/")
+    base = str(cfg.get("api_base", "") or "").strip()
     if not base:
         return {"ok": False, "message": "还没设置服务地址，先在设置里选一个模型来源"}
+    from .util import api_endpoint, normalize_base_url
+    extra_headers = cfg.get("custom_headers") if isinstance(cfg.get("custom_headers"), dict) else {}
     if provider == "anthropic":
-        if not base.endswith("/v1") and "/v1" not in base:
-            base = base + "/v1"
-        url = base + "/models"
+        base = normalize_base_url(base, "https://api.anthropic.com", anthropic=True)
+        url = api_endpoint(base, "/models")
         headers = {"x-api-key": str(cfg.get("api_key", "") or ""),
                    "anthropic-version": "2023-06-01"}
     elif provider == "ollama":
-        url = base + "/api/tags"
+        url = api_endpoint(base, "/api/tags")
         headers = {}
     else:
-        url = base + "/models"
+        # 与 OpenAICompatLLM 聊天地址使用同一规范化规则，避免测试请求 /models 通过而聊天 404。
+        url = api_endpoint(normalize_base_url(base), "/models")
         headers = {"Authorization": "Bearer " + str(cfg.get("api_key", "") or "")}
+    for k, v in extra_headers.items():
+        if k and v is not None:
+            headers[str(k)] = str(v)
     req = api_request(url, headers=headers)
     try:
         from .llm import BaseLLM
@@ -336,9 +347,15 @@ def test_connection(cfg: Any, timeout: int = 5) -> Dict[str, Any]:
                         "message": "API Key 不正确或没有权限，请检查供应商密钥。"}
             info = humanize_error("HTTP %s" % exc.code, provider)
             return {"ok": False, "message": info["title"] + "。" + info["detail"]}
-        # 有些服务不提供 /models 接口，能回 HTTP 就说明网络和地址是通的
-        return {"ok": True,
-                "message": "服务能连上（该服务不提供模型列表），直接发消息试试"}
+        if exc.code == 404:
+            return {"ok": False,
+                    "message": "接口路径找不到（404）：请检查服务地址和协议格式是否正确（OpenAI 兼容地址通常以 /v1 结尾）。"}
+        if exc.code in (405, 501):
+            # 只有明确「方法不支持 / 未实现列表接口」才视为可连通但无列表查询。
+            return {"ok": True,
+                    "message": "服务能连上（该服务不支持模型列表查询），直接发消息试试"}
+        return {"ok": False,
+                "message": "服务返回 HTTP %s，连接未通过：请检查服务地址、额度或稍后重试。" % exc.code}
     except Exception as exc:
         info = humanize_error(str(exc), provider)
         return {"ok": False, "message": info["title"] + "。" + info["detail"]}

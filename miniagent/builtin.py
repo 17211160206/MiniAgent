@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import fnmatch
 import glob
 import io
@@ -14,17 +15,15 @@ import stat
 import subprocess
 import locale
 import sys
-import http.client
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from . import scratch
+from . import scratch, web_tools
 from .tools import ToolError, tool
-from .util import LOG, api_request, is_within, safe_join, truncate
+from .util import LOG, is_within, safe_join, truncate
 
 BLOCKED_COMMAND_PATTERNS = [
     r"\bformat\s+[a-z]:",
@@ -49,87 +48,7 @@ _UA = ("Mozilla/5.0 (Windows NT 6.1; Win64; x64) MiniAgent/0.1 "
        "(compatible; MSIE 9.0; Windows NT 6.1)")
 
 
-def _deepseek_root(cfg) -> Optional[Any]:
-    """配置的是 DeepSeek 官方地址且填了 Key 时返回 (根地址, Key)，否则返回 None。"""
-    provider = str(cfg.get("provider", "") or "").strip().lower()
-    if provider not in ("", "openai_compat", "deepseek", "cloud"):
-        return None
-    base = str(cfg.get("api_base", "") or "").strip().rstrip("/")
-    if not base:
-        return None
-    try:
-        host = (urllib.parse.urlsplit(base).hostname or "").lower()
-    except Exception:
-        return None
-    if host != "deepseek.com" and not host.endswith(".deepseek.com"):
-        return None
-    key = str(cfg.get("api_key", "") or "").strip()
-    if not key:
-        return None
-    root = base[:-3] if base.endswith("/v1") else base
-    return root, key
-
-
-def _deepseek_tool_post(cfg, path: str, payload: Dict[str, Any], timeout: int = 30) -> Optional[Dict[str, Any]]:
-    """调用 DeepSeek 官方工具接口（tools/search 或 tools/fetch）。
-
-    未配置 DeepSeek 时返回 None；请求失败返回 {"_error": "原因"}。
-    """
-    conf = _deepseek_root(cfg)
-    if not conf:
-        return None
-    root, key = conf
-    url = root + "/v1/tools/" + path
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    attempts = 3
-    for attempt in range(attempts):
-        req = api_request(url, data=data, headers=headers, method="POST")
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", "replace")
-            try:
-                body = json.loads(raw)
-            except ValueError:
-                return {"_error": "官方接口返回的数据格式异常"}
-            if not isinstance(body, dict):
-                return {"_error": "官方接口返回的数据格式异常"}
-            return body
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", "replace")
-            except Exception:
-                pass
-            msg = ""
-            try:
-                err_obj = json.loads(detail).get("error") or {}
-                if isinstance(err_obj, dict):
-                    msg = str(err_obj.get("message") or "")
-                elif err_obj:
-                    msg = str(err_obj)
-            except Exception:
-                msg = detail[:200]
-            if exc.code == 402:
-                return {"_error": "DeepSeek 账户余额不足（HTTP 402），请充值后再试"}
-            if exc.code == 401:
-                return {"_error": "DeepSeek API Key 无效（HTTP 401）"}
-            if exc.code == 408 or exc.code == 429 or 500 <= exc.code < 600:
-                if attempt < attempts - 1:
-                    time.sleep(0.8 * (attempt + 1))
-                    continue
-            return {"_error": "HTTP %s%s" % (exc.code, ("：" + msg) if msg else "")}
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-            reason = getattr(exc, "reason", exc)
-            if attempt < attempts - 1:
-                time.sleep(0.8 * (attempt + 1))
-                continue
-            return {"_error": "连接失败：%s" % reason}
-    return {"_error": "连接失败"}
-
-
-def _format_deepseek_results(results: List[Any], limit: int) -> str:
+def _format_search_results(results: List[Any], limit: int) -> str:
     items: List[str] = []
     for r in results[:limit]:
         if not isinstance(r, dict):
@@ -150,10 +69,10 @@ def _format_deepseek_results(results: List[Any], limit: int) -> str:
     return "\n".join(items)
 
 
-def _text_lines(path: str):
+def _text_lines(path: str, snapshot=None):
     """按行处理，先用小样本判断编码，超长单行也限制内存。"""
     import codecs
-    with open(path, "rb") as raw:
+    with (open(path, "rb") if snapshot is None else io.BytesIO(snapshot)) as raw:
         sample = raw.read(32768)
         if sample.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             encoding = "utf-16"
@@ -177,6 +96,69 @@ def _text_lines(path: str):
                     yield line.rstrip("\n")
 
 
+def _search_targets(folder, workspace, respect_ignore, use_rg):
+    """rg 只枚举路径，匹配仍使用同一解码器，避免漏掉 GBK、UTF-16 文件。"""
+    if respect_ignore and use_rg:
+        # 只从绝对 PATH 目录找程序，不执行工作区里的同名脚本。
+        for entry in os.get_exec_path():
+            if not os.path.isabs(entry) or is_within(workspace, entry):
+                continue
+            exe = os.path.join(entry, "rg.exe" if os.name == "nt" else "rg")
+            if os.path.isfile(exe) and os.access(exe, os.X_OK):
+                try:
+                    args = [exe, "--no-config", "--files", "--null", "--no-require-git",
+                            "--no-ignore-global"]
+                    for name in ("node_modules", "__pycache__", "dist", "build", "target"):
+                        args.extend(["-g", "!**/%s/**" % name])
+                    result = subprocess.run(args + ["--", folder], cwd=workspace, timeout=10,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if result.returncode in (0, 1):
+                        for path in result.stdout.split(b"\0"):
+                            if path:
+                                yield os.path.normpath(path.decode("utf8", "surrogateescape"))
+                        return
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                break
+
+    # 无外部依赖时按目录继承常见 .gitignore 规则，后面的 ! 规则可重新包含文件。
+    rules = {}
+
+    def ignored(path, directory):
+        if not respect_ignore:
+            return os.path.basename(path) == ".git"
+        name = os.path.basename(path)
+        skip = name.startswith(".") or directory and name in (
+            "node_modules", "__pycache__", "dist", "build", "target")
+        parent = os.path.dirname(path)
+        while is_within(workspace, parent):
+            if parent not in rules:
+                try:
+                    with open(os.path.join(parent, ".gitignore"), encoding="utf-8-sig", errors="replace") as f:
+                        rules[parent] = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+                except OSError:
+                    rules[parent] = []
+            for rule in reversed(rules[parent]):
+                if rule.endswith("/") and not directory:
+                    continue
+                pattern = rule.lstrip("!").rstrip("/")
+                value = _posix(os.path.relpath(path, parent)) if "/" in pattern else name
+                if fnmatch.fnmatch(value, pattern.lstrip("/")):
+                    return not rule.startswith("!")
+            if parent == workspace or parent == os.path.dirname(parent):
+                break
+            parent = os.path.dirname(parent)
+        return skip
+
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not ignored(os.path.join(root, d), True)]
+        for name in files:
+            path = os.path.join(root, name)
+            if not ignored(path, False) and not os.path.islink(path):
+                yield path
+
+
 def register_builtins(registry, ctx) -> List[str]:
     """把内置工具注册进 registry。ctx: AgentContext（提供 cfg / memory / emit）。"""
     def workspace() -> str:
@@ -196,38 +178,133 @@ def register_builtins(registry, ctx) -> List[str]:
             raise ToolError("拒绝访问工作目录之外的路径: %s（工作目录: %s）" % (full, ws))
         return full
 
+    # 按会话保存最近读取的版本，只存摘要，不缓存文件正文。
+    from . import changes
+    versions = {}
+
+    def version_key(path):
+        return getattr(memory, "file_session", None), os.path.normcase(path)
+
+    def remember_version(key, digest):
+        if len(versions) >= 1024 and key not in versions:
+            versions.pop(next(iter(versions)))
+        versions[key] = digest
+
     # ── 文件 ──────────────────────────────────────────────
+    @tool(description="列出 Python 类、方法、函数的行号与完整名称，供 read_file 的 symbol 使用")
+    def get_symbols(path: str, query: str = "", max_results: int = 100) -> str:
+        """查看 Python 文件结构。
+        :param path: 工作区 Python 文件路径
+        :param query: 按完整名称做不区分大小写的子串筛选
+        :param max_results: 默认 100，最多 500
+        """
+        from . import symbols
+        full = _guard(path)
+        lines, entries, _ = symbols.parse(full)
+        needle = query.casefold()
+        found = [e for e in entries if needle in e.name.casefold()]
+        limit = min(500, max(1, int(max_results)))
+        header = "%s | %d 行 | %d 个匹配" % (_posix(os.path.relpath(full, workspace())), len(lines), len(found))
+        if len(found) > limit:
+            header += " [已截断，请用 query 筛选]"
+        return "\n".join([header] + [e.label() for e in found[:limit]])
+
     @tool(description="读取文本、Word .docx 正文、Excel .xlsx 可见表的单元格原始值")
-    def read_file(path: str, offset: int = 0, limit: int = 800) -> str:
+    def read_file(path: str, offset: int = 0, limit: int = 800,
+                  line_numbers: bool = False, start_line: int = 0, hashline: bool = False,
+                  include_info: bool = False, symbol: str = "") -> str:
         """读取文本文件内容。
         :param path: 文件路径，相对路径基于工作目录
-        :param offset: 从第几行开始（0 为开头）
-        :param limit: 最多读多少行，0 表示全部
+        :param symbol: 用 get_symbols 的 Python 完整名称（如 Client.send）读取整个定义，含装饰器，自动返回区间锚点，不与行范围混用
+        :param offset: 跳过的行数，默认 0
+        :param limit: 最多读多少行，默认 800，0 表示全部
+        :param start_line: 从第几行开始，直接使用 grep_text 的行号（从 1 开始），不要与 offset 同用
+        :param hashline: 返回行锚点及整个读取范围的 range_anchor，用 start_line 和 limit 选定区间
+        :param include_info: 附加读取范围、总行数和剩余行数，行号或锚点模式自动附加
+        :param line_numbers: true 显示原始行号，编辑时去掉行号和竖线
         """
-        full = _guard(path, skill_read=True)
+        full = _guard(path, skill_read=not symbol)
+        if os.path.isdir(full):
+            raise ToolError("路径是目录，请用 list_dir 查看: %s" % full)
         if not os.path.isfile(full):
             raise ToolError("文件不存在: %s" % full)
         start, count = max(0, int(offset)), max(0, int(limit))
+        if start_line:
+            if start_line < 1 or offset:
+                raise ToolError("start_line 从 1 开始，不能与 offset 同用")
+            start = start_line - 1
         remaining = 65536
+        describe = include_info or hashline or line_numbers
+        clipped = False
+        body = []
         lines = []
         ext = os.path.splitext(full)[1].lower()
-        if ext in (".docx", ".xlsx"):
+        track = ext not in (".docx", ".xlsx") and is_within(workspace(), full)
+        if track:
+            before = os.stat(full)
+        with_range = hashline
+        if symbol:
+            from . import symbols
+            if offset or start_line or limit not in (0, 800):
+                raise ToolError("symbol 读取完整定义，不能同时指定行范围")
+            code, entries, editable = symbols.parse(full)
+            entry = symbols.resolve(entries, symbol)
+            start, count = entry.first - 1, entry.last - entry.first + 1
+            source = (line.rstrip("\n") for line in code)
+            describe = line_numbers = True
+            with_range = editable
+            hashline = hashline and editable
+        elif ext in (".docx", ".xlsx"):
             from .office import office_lines
             source = office_lines(full)
         elif ext in (".doc", ".xls", ".docm", ".xlsm", ".pdf", ".pptx", ".zip", ".exe"):
             raise ToolError("暂不支持 %s，请转换为 docx、xlsx 或纯文本。" % ext)
         else:
             source = _text_lines(full)
+        source = iter(source)
+        total = 0
         for i, line in enumerate(source):
+            total = i + 1
             if i < start:
                 continue
+            if line.endswith("…[长行已截断]"):
+                clipped = True
+            if with_range:
+                body.append(line)
+            if hashline:
+                line = "%s|%s" % (changes.line_anchor(i + 1, line), line)
+            elif line_numbers:
+                line = "%d|%s" % (i + 1, line)
             if len(line) >= remaining:
+                clipped = True
                 lines.append(line[:remaining] + "…[已达读取上限]")
                 break
             lines.append(line)
             remaining -= len(line) + 1
             if count and len(lines) >= count:
                 break
+        if describe:
+            total += sum(1 for _ in source)
+            last = start + len(lines)
+            span = "%d-%d" % (start + 1, last) if lines else "无内容"
+            state = "剩余 %d 行" % (total - last) if last < total else "已到文件末尾"
+            if clipped:
+                state += "，内容已截断"
+            label = _posix(os.path.relpath(full, workspace())) if track else path
+            info = "[%s | %s/%d 行 | %s" % (label, span, total, state)
+            if with_range and body and not clipped and track:
+                info += " | range_anchor=" + changes.range_anchor(start + 1, last, "\n".join(body))
+            lines.append(info + "]")
+        if track and before.st_size <= changes.LIMIT:
+            import hashlib
+            digest = hashlib.sha256()
+            with open(full, "rb") as raw:
+                for chunk in iter(lambda: raw.read(131072), b""):
+                    digest.update(chunk)
+            after = os.stat(full)
+            if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+                raise ToolError("读取期间文件已变化，请重试")
+            remember_version(version_key(full), digest.hexdigest())
         return "\n".join(lines)
 
     @tool(risky=True, description="新建 Word 或 Excel 文件，不覆盖已有文件")
@@ -237,7 +314,34 @@ def register_builtins(registry, ctx) -> List[str]:
         :param content: Word 用分段文本，支持 # 标题和 **粗体**；Excel 用制表符分列、换行分行，第一行是表头
         """
         from .office import create_office
-        return create_office(_guard(path), content)
+        full = _guard(path)
+        create_office(full, content)
+        return "已新建 " + _posix(os.path.relpath(full, workspace()))
+
+    @tool(risky=True, description="精确修改已有 UTF-8 文件。多处请一次传 edits，全部基于同一原文，必须唯一且不重叠，任一失败全部不写")
+    def edit_file(path: str, old_string: Optional[str] = None, new_string: Optional[str] = None,
+                  edits: Optional[List[Dict[str, str]]] = None, show_diff: bool = False) -> str:
+        """局部修改现有文件。
+        :param path: 工作区相对路径，建议先 read_file 核对
+        :param old_string: 单处原文，保留缩进，不含行号
+        :param new_string: 单处替换文本，空字符串删除片段
+        :param edits: 1 到 100 项，不与单处参数混用。anchor 替换单行，insert_before 或 insert_after 传行锚点，在该行前或后插入 new_string，自动补换行。range_anchor 原样回传 hashline 读取结果中的区间标识，空串删除整段
+        :param show_diff: true 附加修改差异，默认只返回原文件中的修改行号
+        """
+        full = _guard(path)
+        if edits is None:
+            edits = [{"old_string": old_string, "new_string": new_string}]
+        elif old_string is not None or new_string is not None:
+            raise ToolError("请单独传 edits，不能混用单处参数")
+        key = version_key(full)
+        try:
+            locations, digest, preview = changes.edit_text(full, edits, versions.get(key), show_diff)
+        except (ValueError, OSError) as exc:
+            raise ToolError(str(exc))
+        remember_version(key, digest)
+        summary = "已修改 %s:%s（%d 处，原行号）" % (
+            _posix(os.path.relpath(full, workspace())), "、".join(locations), len(edits))
+        return summary + ("\n" + preview if preview else "")
 
     @tool(risky=True, description="写入文件（覆盖或追加）")
     def write_file(path: str, content: str, append: bool = False) -> str:
@@ -255,7 +359,8 @@ def register_builtins(registry, ctx) -> List[str]:
         mode = "a" if append else "w"
         with io.open(full, mode, encoding="utf-8") as fh:
             fh.write(content)
-        return "已写入 %s（%d 字符）" % (full, len(content))
+        versions.pop(version_key(full), None)
+        return "已写入 %s（%d 字符）" % (_posix(os.path.relpath(full, workspace())), len(content))
 
     @tool(description="清理本轮任务产生的临时文件（仅限本轮专属临时目录内）")
     def delete_temp_files(paths: List[str]) -> str:
@@ -329,35 +434,66 @@ def register_builtins(registry, ctx) -> List[str]:
             parts.append("%d 项未能删除（可能被占用）：%s" % (len(failed), "；".join(failed)))
         return "；".join(parts) or "没有需要清理的临时文件。"
 
-    @tool(description="列出目录内容")
-    def list_dir(path: str = ".", recursive: bool = False, max_entries: int = 300) -> str:
+    def check_path(full, directory=True):
+        try:
+            mode = os.stat(full).st_mode
+        except FileNotFoundError:
+            raise ToolError("路径不存在: %s" % full)
+        except NotADirectoryError:
+            raise ToolError("上级路径不是目录: %s" % full)
+        except PermissionError:
+            raise ToolError("无权访问: %s" % full)
+        if directory and not stat.S_ISDIR(mode):
+            raise ToolError("路径是文件，不是目录: %s" % full)
+
+    def truncated_rows(rows, limit, total=None):
+        # 流式搜索只多取一条，避免为了统计总数扫描整个工作区。
+        count = "共 %d 条，剩余 %d 条" % (total, total - limit) if total else "至少还有 1 条，未统计总数"
+        return "[已截断，显示前 %d 条，%s，请缩小范围或提高上限]\n%s" % (
+            limit, count, "\n".join(rows[:limit]))
+
+    @tool(description="列出工作区相对路径，目录以 / 结尾，超限标明已截断")
+    def list_dir(path: str = ".", recursive: bool = False, max_entries: int = 300,
+                 detailed: bool = False) -> str:
         """列出目录里的文件和子目录。
         :param path: 目录路径
         :param recursive: 是否递归
         :param max_entries: 最多返回多少条
+        :param detailed: 附加文件大小（字节）和本地修改时间
         """
         full = _guard(path, skill_read=True)
-        if not os.path.isdir(full):
-            raise ToolError("不是目录: %s" % full)
+        check_path(full)
+        limit = max(1, int(max_entries))
+        package = not is_within(workspace(), full)
+        def describe(rel):
+            target = os.path.join(full, rel)
+            label = _posix(rel if package else os.path.relpath(target, workspace())) + ("/" if os.path.isdir(target) else "")
+            if not detailed:
+                return label
+            try:
+                info = os.lstat(target)
+                size = "%d B" % info.st_size if stat.S_ISREG(info.st_mode) else "-"
+                return "%s\t%s\t%s" % (label, size, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info.st_mtime)))
+            except OSError:
+                return label + "\t（元信息不可用）"
+
         items: List[str] = []
         if recursive:
-            package = not is_within(workspace(), full)
             for root, dirs, files in os.walk(full):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and
                            (not package or ctx.agent.skills.resource(os.path.join(root, d)))]
                 for name in dirs + files:
-                    items.append(_posix(os.path.relpath(os.path.join(root, name), full)))
-                    if len(items) >= max_entries:
-                        break
-                if len(items) >= max_entries:
-                    break
+                    if len(items) >= limit:
+                        return truncated_rows(items, limit)
+                    items.append(describe(os.path.relpath(os.path.join(root, name), full)))
         else:
-            for name in sorted(os.listdir(full)):
-                mark = "/" if os.path.isdir(os.path.join(full, name)) else ""
-                items.append(name + mark)
-        return "\n".join(items[:max_entries])
+            names = sorted(os.listdir(full))
+            items = [describe(name) for name in names[:limit]]
+            if len(names) > limit:
+                return truncated_rows(items, limit, len(names))
+        return "\n".join(items) or "（空目录）"
 
-    @tool(description="按通配符查找文件，如 **/*.py")
+    @tool(description="按通配符查找文件，返回工作区相对路径。最多 1000 条，超限标明已截断")
     def search_files(pattern: str, root: str = ".", max_results: int = 100) -> str:
         """用 glob 通配符搜索文件路径。
         :param pattern: 通配符，例如 **/*.py 或 *.txt
@@ -365,55 +501,110 @@ def register_builtins(registry, ctx) -> List[str]:
         :param max_results: 最多返回多少条
         """
         base = _guard(root)
+        check_path(base)
         if os.path.isabs(pattern) or os.path.splitdrive(pattern)[0] or ".." in pattern.replace("\\", "/").split("/"):
             raise ToolError("搜索模式必须在指定目录内")
         hits = glob.iglob(os.path.join(glob.escape(base), pattern), recursive=True)
         rel = []
+        limit = min(1000, max(1, int(max_results)))
         for hit in hits:
-            rel.append(_posix(os.path.relpath(_guard(hit), base)))
-            if len(rel) >= min(1000, max(1, int(max_results))):
-                break
+            if len(rel) >= limit:
+                return truncated_rows(sorted(rel), limit)
+            rel.append(_posix(os.path.relpath(_guard(hit), workspace())))
         return "\n".join(sorted(rel)) or "（无匹配）"
 
-    @tool(description="在文件里搜索文本（类 grep）")
-    def grep_text(pattern: str, path: str = ".", file_glob: str = "*.*",
-                  max_results: int = 50) -> str:
+    @tool(description="搜索文本，返回工作区路径:行号:原文。准备编辑时传 hashline=true，命中行锚点可直接用于 edit_file")
+    def grep_text(pattern: str, path: str = ".", file_glob: str = "*",
+                  max_results: int = 50, context: int = 0, literal: bool = False,
+                  mode: str = "content", respect_ignore: bool = True, case_sensitive: bool = False,
+                  hashline: bool = False) -> str:
         """按关键词检索文件内容。
+        :param hashline: 准备编辑时设为 true，content 模式完整 UTF-8 命中行返回 路径:行号#摘要:正文，可直接传行号#摘要给 edit_file 的 anchor、insert_before 或 insert_after
         :param pattern: 关键词或正则表达式
         :param path: 文件或目录路径
         :param file_glob: 只匹配这些文件名，如 *.py
-        :param max_results: 最多返回多少条
+        :param max_results: 命中数上限，默认 50，最多 1000
+        :param literal: true 按普通文本匹配，默认正则
+        :param case_sensitive: true 区分大小写，默认忽略
+        :param mode: content 返回匹配行，files 仅路径，count 每文件匹配行数；后两种按文件数限量
+        :param respect_ignore: 默认遵循忽略规则并跳过依赖和构建目录，false 包含这些文件
+        :param context: 每个命中前后各显示几行（0 到 10），上下文行号后用竖线
         """
+        radius = min(10, max(0, int(context)))
         full = _guard(path)
+        check_path(full, directory=False)
+        limit = min(1000, max(1, int(max_results)))
         try:
-            rx = re.compile(pattern, re.I)
+            rx = re.compile(re.escape(pattern) if literal else pattern, 0 if case_sensitive else re.I)
         except Exception as exc:
             raise ToolError("正则有误: %s" % exc)
-        def targets():
-            if os.path.isfile(full):
-                yield full
-                return
-            for root, dirs, files in os.walk(full):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
-                for f in files:
-                    if fnmatch.fnmatch(f, file_glob):
-                        yield os.path.join(root, f)
-
+        if mode not in ("content", "files", "count"):
+            raise ToolError("mode 仅支持 content、files、count")
+        if os.path.isfile(full):
+            targets = [full]
+        else:
+            targets = (p for p in _search_targets(full, workspace(), respect_ignore,
+                                                  ctx.cfg.get("use_ripgrep", False))
+                       if fnmatch.fnmatch(os.path.basename(p), file_glob))
         out: List[str] = []
-        for target in targets():
+        matches = 0
+        for target in targets:
+            rel = _posix(os.path.relpath(target, workspace()))
+            before = deque(maxlen=radius)
+            through = count = 0
             try:
-                for i, line in enumerate(_text_lines(_guard(target)), 1):
-                    if rx.search(line):
-                        rel = os.path.relpath(target, full if os.path.isdir(full) else workspace())
-                        out.append("%s:%d:%s" % (_posix(rel), i, line.strip()[:200]))
-                        if len(out) >= min(1000, max(1, int(max_results))):
-                            return "\n".join(out)
+                target = _guard(target)
+                snapshot = digest = None
+                if hashline and mode == "content":
+                    # 仅为命中文件取快照，锚点和版本必须来自同一份内容。
+                    if not any(rx.search(row) for row in _text_lines(target)):
+                        continue
+                    try:
+                        snapshot = changes._read(target)
+                        if snapshot is not None:
+                            if b"\0" in snapshot or b"\r" in snapshot.replace(b"\r\n", b""):
+                                snapshot = None
+                            else:
+                                snapshot.decode("utf-8-sig")
+                    except ValueError:
+                        snapshot = None
+                for i, line in enumerate(_text_lines(target, snapshot), 1):
+                    hit = rx.search(line)
+                    if hit:
+                        if matches >= limit and (mode == "content" or not count):
+                            return "[已截断，显示前 %d 条，请缩小范围或提高上限]\n%s" % (limit, "\n".join(out))
+                        count += 1
+                        if mode == "files":
+                            break
+                        if mode == "count":
+                            continue
+                        matches += 1
+                        out.extend(before)
+                        before.clear()
+                        through = i + radius
+                    if mode == "content" and (radius or hit):
+                        label = str(i)
+                        if hit and snapshot is not None and len(line) <= 200:
+                            if digest is None:
+                                digest = changes._hash(snapshot)
+                                remember_version(version_key(target), digest)
+                            label = changes.line_anchor(i, line)
+                        row = "%s:%s%s%s" % (rel, label, ":" if hit else "|", truncate(line, 200))
+                        if i <= through:
+                            out.append(row)
+                        else:
+                            before.append(row)
+                if count and mode != "content":
+                    matches += 1
+                    out.append(rel if mode == "files" else "%s:%d" % (rel, count))
             except OSError:
                 continue
         return "\n".join(out) or "（无匹配）"
 
     # ── 命令 ──────────────────────────────────────────────
-    @tool(risky=True, description="执行系统命令（cmd/PowerShell 语法由系统决定）")
+    shell = os.path.basename(os.environ.get("COMSPEC") or "cmd.exe") if os.name == "nt" else "/bin/sh"
+
+    @tool(risky=True, description="使用 %s 语法执行命令，返回退出码、stdout 和 stderr" % shell)
     def run_command(command: str, cwd: str = "", timeout: int = 60) -> str:
         """执行一条 shell 命令并返回输出。
         :param command: 命令字符串，例如 dir 或 python --version
@@ -425,11 +616,12 @@ def register_builtins(registry, ctx) -> List[str]:
             if re.search(pat, low):
                 raise ToolError("已拦截高危命令（命中规则 %s）" % pat)
         workdir = _guard(cwd) if cwd else workspace()
+        check_path(workdir)
         try:
             proc = subprocess.Popen(command, shell=True, cwd=workdir, env=scratch.child_env(),
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
-                output, _ = proc.communicate(timeout=max(1, int(timeout)))
+                output, errors = proc.communicate(timeout=max(1, int(timeout)))
             except subprocess.TimeoutExpired:
                 # 先结束命令树，单独关掉 cmd 会留下它启动的程序。
                 if os.name == "nt" and proc.poll() is None:
@@ -447,22 +639,15 @@ def register_builtins(registry, ctx) -> List[str]:
             return "命令超时（%s 秒）" % timeout
         except Exception as exc:
             return "执行失败: %s: %s" % (type(exc).__name__, exc)
-        out = _decode_command(output)
-        head = "[退出码 %d]\n" % proc.returncode
-        return head + truncate(out, 6000)
+        head = "[退出码 %d] [shell: %s]" % (proc.returncode, shell)
+        out, err = _decode_command(output), _decode_command(errors)
+        budget = max(3000, 6000 - len(err))
+        return "%s\n[stdout]\n%s\n[stderr]\n%s" % (
+            head, truncate(out, budget) or "（空）", truncate(err, max(3000, 6000 - len(out))) or "（空）")
 
     # ── 网络 ──────────────────────────────────────────────
-    def _current_question() -> str:
-        """取用户本轮问题作为搜索的 ori_question，帮助官方搜索理解意图。"""
-        try:
-            for m in reversed(ctx.agent.memory.history()):
-                if m.get("role") == "user" and (m.get("content") or "").strip():
-                    return str(m["content"]).strip()[:10000]
-        except Exception:
-            pass
-        return ""
 
-    @tool(description="抓取网页正文（DeepSeek 官方接口返回 Markdown；不可用时退回下载 HTML 去标签）")
+    @tool(description="抓取网页正文（供应商接口返回 Markdown；不可用时退回下载 HTML 去标签）")
     def fetch_url(url: str, max_chars: int = 6000) -> str:
         """抓取网页并返回正文。
         :param url: 以 http/https 开头的网址
@@ -476,8 +661,8 @@ def register_builtins(registry, ctx) -> List[str]:
         parts = urllib.parse.urlsplit(url)
         if parts.username or parts.password:
             raise ToolError("URL 不能携带用户名或密码")
-        official_err = ""
-        body = _deepseek_tool_post(ctx.cfg, "fetch", {"url": url}, timeout=30)
+        provider_err = ""
+        body = web_tools.post(ctx.cfg, "fetch", {"url": url})
         if body is not None:
             if "_error" not in body:
                 content = str(body.get("content") or "").strip()
@@ -485,10 +670,10 @@ def register_builtins(registry, ctx) -> List[str]:
                 if content:
                     text = ("# " + title + "\n\n" + content) if title else content
                     return truncate(text, max_chars)
-                official_err = "官方接口没有取到正文"
+                provider_err = "供应商接口没有取到正文"
             else:
-                official_err = body.get("_error") or "官方接口失败"
-            LOG.warning("DeepSeek Fetch 接口失败，改用直接抓取: %s", official_err)
+                provider_err = body.get("_error") or "供应商接口失败"
+            LOG.warning("供应商 Fetch 接口失败，改用直接抓取: %s", provider_err)
         req = urllib.request.Request(url, headers={"User-Agent": _UA})
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -496,8 +681,8 @@ def register_builtins(registry, ctx) -> List[str]:
                 ctype = resp.headers.get("Content-Type", "")
         except Exception as exc:
             msg = "抓取失败: %s: %s" % (type(exc).__name__, exc)
-            if official_err:
-                msg += "（官方接口：%s）" % official_err
+            if provider_err:
+                msg += "（供应商接口：%s）" % provider_err
             return msg
         enc = "utf-8"
         m = re.search(r"charset=([\w\-]+)", ctype, re.I)
@@ -517,12 +702,11 @@ def register_builtins(registry, ctx) -> List[str]:
             text = re.sub(r"\n{3,}", "\n\n", text)
             text = re.sub(r"[ \t]{2,}", " ", text)
         result = truncate(text.strip(), max_chars)
-        if official_err:
-            result = "（官方接口没成功：%s，已改用备用抓取）\n%s" % (official_err, result)
+        if provider_err:
+            result = "（供应商接口没成功：%s，已改用备用抓取）\n%s" % (provider_err, result)
         return result
 
-    @tool(description=("联网搜索（DeepSeek 官方搜索优先，返回标题+链接+来源/日期+长摘要；"
-                       "支持 site: / -site: / \"精确短语\" / -词 / lang: / after: / before: 语法）"))
+    @tool(description="联网搜索，优先使用供应商接口，不可用时切换到内置搜索。返回标题、链接和摘要。")
     def web_search(query: str, max_results: int = 5) -> str:
         """搜索网页。
         :param query: 搜索关键词，可用 site:github.com、lang:zh、after:2025-01-01 等语法
@@ -539,67 +723,20 @@ def register_builtins(registry, ctx) -> List[str]:
             limit = 5
         limit = max(1, min(50, limit))
 
-        official_err = ""
-        payload: Dict[str, Any] = {"query": query, "count": limit}
-        ori = _current_question()
-        if ori and ori != query:
-            payload["ori_question"] = ori
-        body = _deepseek_tool_post(ctx.cfg, "search", payload, timeout=25)
-        if body is not None:
-            if "_error" not in body:
-                results = body.get("results") or []
-                if not results:
-                    return "没有搜到相关结果。可以换个关键词，或调整 site:/after:/lang: 等搜索语法再试。"
-                return _format_deepseek_results(results, limit)
-            official_err = body.get("_error") or "官方接口失败"
-            LOG.warning("DeepSeek Search 接口失败，改用备用搜索: %s", official_err)
-
-        q = urllib.parse.quote(query)
-        endpoints = [
-            ("bing", "https://www.bing.com/search?q=%s&setlang=zh-CN" % q),
-            ("duckduckgo", "https://html.duckduckgo.com/html/?q=%s" % q),
-        ]
-        last_err = ""
-        for tag, url in endpoints:
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": _UA})
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    html = resp.read(1024 * 1024).decode("utf-8", "replace")
-            except Exception as exc:
-                last_err = "%s: %s" % (tag, exc)
-                continue
-            items: List[str] = []
-            if tag == "bing":
-                blocks = re.findall(r"(?is)<li class=\"b_algo\".*?</li>", html)
-                for b in blocks:
-                    t = re.search(r"(?is)<h2>.*?>(.*?)</a>", b)
-                    link = re.search(r'href="(http[^"]+)"', b)
-                    snip = re.search(r"(?is)<p[^>]*>(.*?)</p>", b)
-                    if t:
-                        items.append("- %s\n  %s\n  %s" % (
-                            _strip_tags(t.group(1)),
-                            link.group(1) if link else "",
-                            _strip_tags(snip.group(1)) if snip else "",
-                        ))
-            else:
-                blocks = re.findall(r"(?is)<div class=\"result[^\"]*\".*?</div>\s*</div>", html)
-                for b in blocks[:20]:
-                    t = re.search(r"(?is)<a[^>]*class=\"result__a\"[^>]*>(.*?)</a>", b)
-                    link = re.search(r'class="result__a"[^>]*href="([^"]+)"', b)
-                    snip = re.search(r"(?is)class=\"result__snippet\"[^>]*>(.*?)</a>", b)
-                    if t:
-                        items.append("- %s\n  %s\n  %s" % (
-                            _strip_tags(t.group(1)),
-                            urllib.parse.unquote(link.group(1)) if link else "",
-                            _strip_tags(snip.group(1)) if snip else "",
-                        ))
-            if items:
-                result = "\n".join(items[:limit])
-                if official_err:
-                    result = "（官方接口没成功：%s，已改用备用搜索）\n%s" % (official_err, result)
-                return result
-        errs = [x for x in (("官方接口：" + official_err) if official_err else "", last_err) if x]
-        return "搜索失败（%s）。可改用 fetch_url 直接抓指定页面。" % ("；".join(errs) or "无可用源")
+        body = web_tools.post(ctx.cfg, "search", {"query": query, "count": limit})
+        if body and body.get("results"):
+            results = _format_search_results(body["results"], limit)
+            if body.get("overview"):
+                results += "\n百炼模型概述（非原文）：\n" + str(body["overview"])[:1200]
+            return results
+        reason = (body or {}).get("_error")
+        if reason:
+            LOG.warning("供应商搜索失败，改用内置搜索: %s", reason)
+        rows = web_tools.fallback_search(query, limit, _UA)
+        notice = "（供应商搜索：%s，已切换到内置搜索）\n" % reason if reason else ""
+        if not rows:
+            return notice + "未获取到可靠的相关结果。请换关键词，或用 fetch_url 阅读已知来源。"
+        return notice + _format_search_results(rows, limit)
 
     # ── Python 沙箱 ────────────────────────────────────────
     @tool(risky=True, description="在独立子进程里执行 Python 代码片段")
@@ -719,6 +856,8 @@ def register_builtins(registry, ctx) -> List[str]:
         if rt is None or not hasattr(rt, "models"):
             return "当前运行环境不支持通过工具更新运行时配置，请引导用户在设置页手动修改。"
 
+        from .models import effort_codes
+
         def masked_providers():
             out = []
             for p in rt.models.providers():
@@ -748,12 +887,16 @@ def register_builtins(registry, ctx) -> List[str]:
                                                    max_tokens, system_prompt, active_model))
                        or bool(provider or model))
         if str(action or "").strip().lower() in ("get", "read", "status") or not has_changes:
+            models = rt.models.list_models()
+            for item in models:
+                # 保留 false 和 0，省去未设置的可选字段。
+                for key in list(item):
+                    if item[key] in (None, "", [], {}):
+                        del item[key]
             cfg_dict = {
                 "config_path": rt.config_path,
                 "active_model_id": rt.models.active_id(),
-                "provider": rt.cfg.get("provider", ""),
-                "model": rt.cfg.get("model", ""),
-                "api_base": rt.cfg.get("api_base", ""),
+                "available_efforts": effort_codes(rt.models.active()),
                 "has_key": bool(rt.cfg.get("api_key")),
                 "reasoning_effort": rt.cfg.get("reasoning_effort", ""),
                 "ui_theme_mode": rt.cfg.get("ui_theme_mode", "dark"),
@@ -761,16 +904,16 @@ def register_builtins(registry, ctx) -> List[str]:
                 "max_tokens": rt.cfg.get("max_tokens", 0),
                 "permission_mode": rt.cfg.get("permission_mode", "ask"),
                 "providers": masked_providers(),
-                "models": rt.models.list_models(),
+                "models": models,
             }
-            return json.dumps(cfg_dict, ensure_ascii=False)
+            if not cfg_dict["active_model_id"]:
+                cfg_dict.update({k: rt.cfg.get(k, "") for k in ("provider", "model", "api_base")})
+            return json.dumps(cfg_dict, ensure_ascii=False, separators=(",", ":"))
 
         # ── 预检全部参数（先校验后写盘）──
         eff = "" if reasoning_effort is None else str(reasoning_effort).strip().lower()
         if eff == "off":
             eff = "none"
-        if reasoning_effort is not None and eff not in ("", "low", "high", "max", "none"):
-            raise ToolError("reasoning_effort 只能是 low / high / max / none（或空字符串恢复默认）")
         if ui_theme_mode is not None and str(ui_theme_mode).strip().lower() not in ("dark", "light"):
             raise ToolError("ui_theme_mode 只能是 dark 或 light")
         if temperature is not None and not (0.0 <= float(temperature) <= 2.0):
@@ -852,7 +995,14 @@ def register_builtins(registry, ctx) -> List[str]:
                 rt.models.set_active(hit["id"])
                 changed.append("切换当前模型到「%s」" % hit["label"])
             if reasoning_effort is not None:
-                rt.cfg.set("reasoning_effort", eff)
+                allowed = effort_codes(rt.models.active())
+                if eff and eff not in allowed:
+                    raise ToolError("当前模型不支持思考档位 %s，可用：%s。传空字符串恢复默认。" %
+                                    (eff, " / ".join(allowed) or "无"))
+                # 同步当前模型的思考记忆，否则 ModelConfigView 会用旧模型记忆压过这里的新值。
+                r_eff = rt.models.set_effort(rt.models.active_id(), eff)
+                if not r_eff.get("ok"):
+                    rt.cfg.set("reasoning_effort", eff)
                 changed.append("思考强度=%s" % (eff or "默认"))
             if ui_theme_mode is not None:
                 ui_mode = str(ui_theme_mode).strip().lower()
@@ -863,6 +1013,7 @@ def register_builtins(registry, ctx) -> List[str]:
                 changed.append("temperature=%s" % float(temperature))
             if max_tokens is not None:
                 rt.cfg.set("max_tokens", int(max_tokens))
+                rt.models.set_max_output(rt.models.active_id(), int(max_tokens))
                 changed.append("max_tokens=%d" % int(max_tokens))
             if system_prompt:
                 rt.cfg.set("system_prompt", str(system_prompt).strip())
@@ -898,10 +1049,16 @@ def register_builtins(registry, ctx) -> List[str]:
         }, ensure_ascii=False)
 
     registered: List[str] = []
-    for fn in (read_file, write_file, create_document, delete_temp_files, list_dir, search_files, grep_text,
+    for fn in (read_file, get_symbols, edit_file, write_file, create_document, delete_temp_files, list_dir, search_files, grep_text,
                run_command, fetch_url, web_search, python_eval,
                remember, recall, get_time):
         t = registry.register_func(fn, source="builtin")
+        if fn is edit_file:
+            props = t.parameters["properties"]
+            props["edits"].update(type="array", items={
+                "type": "object", "required": ["new_string"],
+                "properties": {k: {"type": "string"} for k in ("old_string", "anchor", "insert_before", "insert_after", "range_anchor", "new_string")}})
+            props["old_string"]["type"] = props["new_string"]["type"] = "string"
         registered.append(t.name)
     t_ask = registry.register_func(ask_user_question, source="builtin")
     t_ask.description = (
@@ -960,7 +1117,7 @@ def register_builtins(registry, ctx) -> List[str]:
         "type": "object",
         "properties": {
             "action": {"type": "string", "description": "get 表示只读查看当前脱敏配置；apply（默认）表示应用下面的修改项"},
-            "reasoning_effort": {"type": "string", "description": "思考强度：low / high / max / none，传空字符串恢复服务端默认"},
+            "reasoning_effort": {"type": "string", "description": "按 get 的 available_efforts 原值填写。切换时按目标模型校验，max 与 xhigh 不互换，空字符串恢复默认"},
             "ui_theme_mode": {"type": "string", "description": "界面颜色模式：dark（深色模式）或 light（浅色模式）"},
             "temperature": {"type": "number", "description": "采样温度 0~2，不传表示不修改"},
             "max_tokens": {"type": "integer", "description": "最大输出 token 数，0 自动或 256~32768，不传表示不修改"},
@@ -994,9 +1151,3 @@ def register_builtins(registry, ctx) -> List[str]:
 def _posix(p: str) -> str:
     """Windows 路径统一成 / 分隔，模型更好理解。"""
     return p.replace("\\", "/")
-
-
-def _strip_tags(s: str) -> str:
-    s = re.sub(r"(?s)<[^>]+>", "", s or "")
-    return (s.replace("&amp;", "&").replace("&quot;", '"')
-             .replace("&#39;", "'").replace("&nbsp;", " ").strip())

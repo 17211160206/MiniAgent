@@ -44,6 +44,69 @@ def _table_aligns(cells: List[str]) -> Optional[List[Optional[str]]]:
     return aligns
 
 
+class MarkdownStream:
+    """只扫描新到的完整行，跨行结构结束后再交给正式解析器。"""
+
+    def __init__(self):
+        self.partial = []
+        self.lines = []
+        self.marker = ""
+        self.group = ""
+        self.reflow = False
+
+    def feed(self, chunk):
+        ready = []
+        parts = chunk.split("\n")
+        self.partial.append(parts[0])
+        if len(parts) == 1:
+            return ""
+        parts[0] = "".join(self.partial)
+        self.partial = [parts.pop()]
+        for line in parts:
+            stripped = line.strip()
+            if self.marker:
+                self.lines.append(line + "\n")
+                if self.marker == "$$":
+                    if stripped != "$$":
+                        continue
+                elif not (stripped.startswith(self.marker) and set(stripped) == {self.marker[0]}):
+                    continue
+                self.marker = ""
+            else:
+                # 表格可能还在追加行，列表和脚注可能还有缩进续行。
+                if self.group and stripped:
+                    if ((self.group == "table" and "|" in line) or
+                            (self.group != "table" and line.startswith((" ", "\t"))
+                             and not _LIST_RE.match(line))):
+                        self.lines.append(line + "\n")
+                        continue
+                self.group = ""
+                ready.extend(self.lines)
+                self.lines.clear()
+                self.lines.append(line + "\n")
+                fence = _FENCE_RE.match(line)
+                if fence:
+                    self.marker = fence.group(1)
+                    continue
+                if stripped.startswith("$$"):
+                    inner = stripped[2:]
+                    if not (inner.endswith("$$") and inner[:-2].strip()):
+                        self.marker = "$$"
+                        continue
+                elif _FOOT_RE.match(line):
+                    self.group = "foot"
+                    continue
+                elif "|" in line:
+                    self.group = "table"
+                    continue
+                elif _LIST_RE.match(line):
+                    self.group = "list"
+                    continue
+            ready.extend(self.lines)
+            self.lines.clear()
+        return "".join(ready)
+
+
 def parse_markdown(text: str) -> List[Dict[str, Any]]:
     """把 Markdown 文本拆成块列表，每个块是带 type 字段的字典。"""
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")

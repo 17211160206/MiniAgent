@@ -73,6 +73,17 @@ def init_db() -> bool:
                      "WHEN OLD.id=(SELECT boundary FROM summaries WHERE session_id=OLD.session_id) "
                      "BEGIN DELETE FROM summaries WHERE session_id=OLD.session_id; END")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_sid ON messages(session_id, id)")
+        # boundary 是摘要覆盖到的位置，after_id 是压缩卡片在聊天中的位置。
+        conn.execute("CREATE TABLE IF NOT EXISTS compactions (session_id TEXT, boundary INTEGER, "
+                     "after_id INTEGER, body TEXT, automatic INTEGER, before_tokens INTEGER, "
+                     "after_tokens INTEGER, PRIMARY KEY(session_id, boundary))")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_compact_page ON compactions(session_id, after_id)")
+        conn.execute("CREATE TRIGGER IF NOT EXISTS clear_compactions AFTER DELETE ON messages "
+                     "BEGIN DELETE FROM compactions WHERE session_id=OLD.session_id AND "
+                     "(boundary=OLD.id OR after_id=OLD.id); END")
+        # 旧版只有最后一份摘要，按真实覆盖边界显示，不猜测压缩发生时间。
+        conn.execute("INSERT OR IGNORE INTO compactions(session_id,boundary,after_id,body) "
+                     "SELECT session_id,boundary,boundary,body FROM summaries")
         # 任务跟随发起它的消息，清空会话时一起删除。
         if "task_status" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
             conn.execute("ALTER TABLE messages ADD COLUMN task_status TEXT")
@@ -117,45 +128,50 @@ def _table_columns(conn: Any, table: str) -> Any:
     return {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table)}
 
 
-def _session_select_sql(conn: Any) -> Any:
-    """兼容缺列的老库：按实际列拼 SELECT，返回 (sql, 是否有 archived 列)。"""
+def _session_select_sql(conn: Any, query: str = "") -> str:
+    """兼容缺列的老库：按实际列拼 SELECT。"""
     cols = _table_columns(conn, "sessions")
     has_archived = "archived" in cols
     ws = "s.workspace" if "workspace" in cols else "''"
     arch = "s.archived" if has_archived else "0"
-    has_messages = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone() is not None
-    if has_messages and "ts" in _table_columns(conn, "messages"):
+    cols = _table_columns(conn, "messages")
+    if {"ts", "session_id"} <= cols:
         chat = ("COALESCE((SELECT MAX(ts) FROM messages WHERE session_id = s.id), "
                 "s.created_at, s.updated_at, 0)")
     else:
         chat = "COALESCE(s.created_at, s.updated_at, 0)"
-    sql = ("SELECT s.id, s.title, s.model, s.updated_at, %s AS ws, %s AS arch, %s AS chat_ts "
-           "FROM sessions s " % (ws, arch, chat))
-    return sql, has_archived
+    # 只找每个会话最后一条命中的提问，不搜索工具输出或附件正文。
+    match = status = "NULL"
+    if {"session_id", "role", "id", "content"} <= cols:
+        if query:
+            match = ("(SELECT id FROM messages WHERE session_id=s.id AND role='user' "
+                     "AND instr(lower(content), lower(:q))>0 ORDER BY id DESC LIMIT 1)")
+        if "task_status" in cols:
+            status = ("(SELECT task_status FROM messages WHERE session_id=s.id AND role='user' "
+                      "ORDER BY id DESC LIMIT 1)")
+    sql = ("SELECT s.id, s.title, s.model, s.updated_at, %s AS ws, %s AS arch, %s AS chat_ts, "
+           "%s AS match_id, %s AS last_status FROM sessions s " % (ws, arch, chat, match, status))
+    return sql
 
 
 def _session_dict(row: Any) -> Dict[str, Any]:
     return {"id": row[0], "title": row[1] or "新的对话", "model": row[2] or "",
             "updated_at": row[3] or 0, "workspace": row[4] or "",
-            "chat_ts": float(row[6] or 0), "archived": bool(row[5])}
+            "chat_ts": float(row[6] or 0), "archived": bool(row[5]),
+            "match_id": row[7], "last_status": row[8]}
 
 
 def list_sessions(limit: int = 60, query: str = "", archived: bool = False) -> List[Dict[str, Any]]:
     try:
         conn = _connect()
         try:
-            select_sql, has_archived = _session_select_sql(conn)
-            where = "(instr(lower(COALESCE(s.title, '')), lower(?)) > 0 OR ? = '')"
-            params = [query, query]
-            if has_archived:
-                where += " AND COALESCE(s.archived, 0) = ?"
-                params.append(1 if archived else 0)
-            elif archived:
-                where += " AND 0 = 1"
+            select_sql = _session_select_sql(conn, query)
+            where = "COALESCE(arch, 0) = :archived"
+            if query:
+                where += " AND (instr(lower(s.title), lower(:q)) > 0 OR match_id IS NOT NULL)"
             rows = conn.execute(select_sql + "WHERE " + where +
-                                " ORDER BY chat_ts DESC, s.rowid DESC LIMIT ?",
-                                params + [int(limit)]).fetchall()
+                                " ORDER BY chat_ts DESC, s.rowid DESC LIMIT :limit",
+                                {"q": query, "archived": int(archived), "limit": int(limit)}).fetchall()
         finally:
             conn.close()
         return [_session_dict(r) for r in rows]
@@ -168,7 +184,7 @@ def get_session(sid: str) -> Optional[Dict[str, Any]]:
     try:
         conn = _connect()
         try:
-            select_sql, _ = _session_select_sql(conn)
+            select_sql = _session_select_sql(conn)
             row = conn.execute(select_sql + "WHERE s.id = ? LIMIT 1", (sid,)).fetchone()
         finally:
             conn.close()
@@ -486,10 +502,21 @@ def add_message(sid, role, content, meta=None):
         conn.close()
 
 
-def set_task_status(mid, status):
+def set_task_status(mid, status, had_changes=False):
     conn = _connect()
     try:
         with conn:
+            if had_changes:
+                # 备份清理之后，仍能告诉用户这一轮曾有文件变更。
+                row = conn.execute("SELECT meta FROM messages WHERE id=? AND role='user'", (mid,)).fetchone()
+                if row:
+                    try:
+                        meta = json.loads(row[0] or "{}")
+                    except (ValueError, TypeError, RecursionError):
+                        meta = None
+                    if isinstance(meta, dict):
+                        meta["had_changes"] = True
+                        conn.execute("UPDATE messages SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), mid))
             conn.execute("UPDATE messages SET task_status=? WHERE id=? AND role='user'", (status, mid))
     finally:
         conn.close()
@@ -506,14 +533,11 @@ def list_tasks(limit=100):
         conn.close()
 
 
-def task_offset(sid, mid):
-    # 优先定位紧跟该请求的回复。中止时可能没有回复。
+def message_offset(sid, mid):
     conn = _connect()
     try:
-        row = conn.execute("SELECT count(*), (SELECT role FROM messages WHERE session_id=? "
-                           "AND id>? ORDER BY id LIMIT 1) FROM messages WHERE session_id=? AND id>?",
-                           (sid, mid, sid, mid)).fetchone()
-        return row[0] - int(row[1] == "assistant")
+        return conn.execute("SELECT count(*) FROM messages WHERE session_id=? AND id>?",
+                            (sid, mid)).fetchone()[0]
     finally:
         conn.close()
 
@@ -547,25 +571,39 @@ def session_skills(sid, names=None):
         conn.close()
 
 
-def recent_messages(sid: str, limit: int, offset: int = 0) -> List[Dict[str, str]]:
+def recent_messages(sid: str, limit: int, offset: int = 0) -> List[Dict[str, Any]]:
     """从最新一条往前取，返回时恢复成阅读顺序。"""
     conn = _connect()
     try:
         rows = conn.execute("SELECT role, content, CASE WHEN role='user' OR "
                             "instr(meta, '\"supplements\":') > 0 OR instr(meta, '\"resume_available\":') > 0 "
-                            "THEN meta END FROM messages WHERE session_id=? "
+                            "OR instr(meta, '\"protocol\":') > 0 "
+                            "THEN meta END, id, task_status FROM messages WHERE session_id=? "
                             "ORDER BY id DESC LIMIT ? OFFSET ?", (sid, limit, offset)).fetchall()
         result = []
-        for role, content, raw in reversed(rows):
+        for role, content, raw, mid, status in reversed(rows):
             item = {"role": role, "content": content}
+            item.update(id=mid, task_status=status)
             if raw:
                 key = "skills" if role == "user" else "supplements"
-                meta = json.loads(raw)
+                try:
+                    meta = json.loads(raw)
+                except (ValueError, TypeError, RecursionError):
+                    # 附加信息损坏时仍要显示消息正文。
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                if role == "user" and meta.get("had_changes"):
+                    item["had_changes"] = True
                 values = meta.get(key)
                 if meta.get("resume_available"):
                     item["resume_available"] = True
                 if values:
                     item[key] = values
+                if role == "assistant":
+                    protocol = meta.get("protocol")
+                    if isinstance(protocol, list) and protocol:
+                        item["protocol"] = protocol
             result.append(item)
         return result
     finally:
@@ -648,14 +686,51 @@ def active_context(sid, limit, detailed=False):
         conn.close()
 
 
-def save_summary(sid, boundary, body):
+def page_compactions(sid, rows):
+    """只读取当前页的卡片，不占消息分页名额，也不进入模型历史。"""
+    if not rows:
+        return {}
+    conn = _connect()
+    try:
+        result = {}
+        for mid, text, auto, before, after in conn.execute(
+                "SELECT after_id,body,automatic,before_tokens,after_tokens FROM compactions "
+                "WHERE session_id=? AND after_id BETWEEN ? AND ? ORDER BY after_id,boundary",
+                (sid, rows[0]["id"], rows[-1]["id"])):
+            result.setdefault(mid, []).append(dict(summary=text, auto=auto, total_before=before, after=after))
+        return result
+    finally:
+        conn.close()
+
+
+def save_compaction_usage(sid, boundary, after):
     conn = _connect()
     try:
         with conn:
+            conn.execute("UPDATE compactions SET after_tokens=? WHERE session_id=? AND boundary=?",
+                         (after, sid, boundary))
+    finally:
+        conn.close()
+
+
+def save_summary(sid, boundary, body, auto=False, before=None, expected=None):
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if expected is not None:
+                current = conn.execute("SELECT boundary FROM summaries WHERE session_id=?", (sid,)).fetchone()
+                if (current[0] if current else 0) != expected:
+                    raise ValueError("会话已更改，请重新压缩")
             if not body:
+                conn.execute("DELETE FROM compactions WHERE session_id=?", (sid,))
                 conn.execute("DELETE FROM summaries WHERE session_id=?", (sid,))
             elif conn.execute("SELECT 1 FROM messages WHERE session_id=? AND id=?", (sid, boundary)).fetchone():
                 conn.execute("INSERT OR REPLACE INTO summaries VALUES (?,?,?)", (sid, boundary, body))
+                conn.execute("INSERT OR REPLACE INTO compactions "
+                             "(session_id,boundary,after_id,body,automatic,before_tokens) "
+                             "SELECT ?,?,MAX(id),?,?,? FROM messages WHERE session_id=?",
+                             (sid, boundary, body, auto, before, sid))
             else:
                 raise ValueError("会话已更改，请重新压缩")
     finally:
